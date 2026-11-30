@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from interpreter import (APP_TITLE, FRAME_SAMPLES, SAMPLE_RATE, SERVICE, HistoryStore,
                          Interpreter as AudioBackend, clock_text, safe_filename)
-from routes import KEYS, priority_loop, priority_order
+from routes import KEYS, check_service_connection, priority_loop, priority_order
 from window_chrome import WindowsTitleStrip, main_frame_handle, show_main_on_taskbar
 
 PAPER = "#FAFBFE"
@@ -1494,16 +1494,25 @@ class InterpreterWindow(ctk.CTk):
         draw_order()
         label(services, "从上到下尝试，跳过没有密钥的服务。", 11, MUTED).pack(anchor="w", padx=3, pady=5)
         self.entries = {}
-        for name, account in (
-            ("Kimi Code 订阅 Key", "kimi_key"), ("DeepSeek API Key", "deepseek_key"),
-        ):
+        for provider, name in (("Kimi 订阅", "Kimi Code 订阅 Key"), ("DeepSeek", "DeepSeek API Key")):
+            account = KEYS[provider][0]
             caption(services, name)
-            entry = ctk.CTkEntry(services, show="*", border_width=1, border_color=BORDER, fg_color="white", text_color=INK)
-            entry.pack(fill="x", padx=3, pady=(0, 3))
+            row = ctk.CTkFrame(services, fg_color="transparent")
+            row.pack(fill="x", padx=3, pady=(0, 3))
+            entry = ctk.CTkEntry(row, show="*", border_width=1, border_color=BORDER, fg_color="white", text_color=INK)
+            entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            outcome = label(services, "", 11, MUTED, anchor="w", justify="left", wraplength=260)
+            test = button(row, "测试连接", None, 72, fill=SELECT)
+            test.configure(command=lambda p=provider, e=entry, t=test, o=outcome:
+                           self._test_api_connection(page, p, e, t, o))
+            test.pack(side="right")
             try:
                 entry.insert(0, keyring.get_password(SERVICE, account) or "")
             except Exception:
                 entry.configure(state="disabled")
+                test.configure(state="disabled")
+                outcome.configure(text="无法读取 Windows 凭据")
+                outcome.pack(fill="x", padx=3, pady=(0, 2))
             self.entries[account] = entry
 
         appearance = sections["外观"][1]
@@ -1525,6 +1534,34 @@ class InterpreterWindow(ctk.CTk):
                    self.overlay_alpha_percent, self.set_overlay_alpha)
         self.settings_tab = show
         show("录制")
+
+    def _test_api_connection(self, page, provider, entry, control, outcome):
+        key = entry.get().strip()
+        outcome.pack(after=entry.master, fill="x", padx=3, pady=(0, 2))
+        if not key:
+            outcome.configure(text="请先填写密钥", text_color="#A24460")
+            return
+
+        control.configure(state="disabled")
+        outcome.configure(text="正在测试连接…", text_color=MUTED)
+        result = queue.SimpleQueue()
+
+        def check():
+            result.put(check_service_connection(provider, key))
+
+        def update():
+            if self.settings_page is not page or self.closing:
+                return
+            try:
+                success, message = result.get_nowait()
+            except queue.Empty:
+                self.after(75, update)
+                return
+            outcome.configure(text=message, text_color=ACCENT if success else "#A24460")
+            control.configure(state="normal")
+
+        threading.Thread(target=check, name="api-connection-test", daemon=True).start()
+        self.after(75, update)
 
     def save_settings(self):
         try:

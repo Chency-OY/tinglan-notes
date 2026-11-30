@@ -8,7 +8,8 @@ import httpx
 import numpy as np
 
 from interpreter import FRAME_SAMPLES, SAMPLE_RATE
-from routes import MINUTE_BYTES, speech_batches, priority_loop, translate_segment, translate_text
+from routes import (MINUTE_BYTES, check_service_connection, priority_loop, simplified_chinese,
+                    speech_batches, translate_segment, translate_text)
 
 
 def buffered_app(pcm):
@@ -138,6 +139,30 @@ class SpeechBatchTests(unittest.TestCase):
         self.assertEqual(pair, ("保留下来的原文", ""))
         self.assertIn(("source", "保留下来的原文"), notifications)
         self.assertIn("已保留原文", notifications[-1][1])
+
+    def test_connection_probes_distinguish_speech_and_translation(self):
+        paths = []
+
+        def reply(request):
+            paths.append(request.url.path)
+            if request.url.path == "/v1/tools/asr":
+                self.assertIn(b"RIFF", request.content)
+                return httpx.Response(200, json={"text": ""})
+            return httpx.Response(401)
+
+        with patch("routes.online_client", return_value=httpx.Client(transport=httpx.MockTransport(reply))):
+            success, message = check_service_connection("DeepSeek", "test")
+        self.assertFalse(success)
+        self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions"])
+        self.assertIn("语音识别连接成功", message)
+        self.assertIn("密钥无效", message)
+
+    def test_windows_transcript_converts_traditional_chinese_to_simplified(self):
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("Windows text mapping")
+        self.assertEqual(simplified_chinese("麥克風錄製繁體，會議筆記。 English"),
+                         "麦克风录制繁体，会议笔记。 English")
 
     def test_latest_turn_and_context_are_separate(self):
         captured = {}
