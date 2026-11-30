@@ -1,6 +1,7 @@
 """Ordered speech translation routes for interactive microphone sessions."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import queue
 import subprocess
 import sys
@@ -175,12 +176,19 @@ def priority_loop(app):
     try:
         if app.previous_saved is not None:
             app.previous_saved.wait()
-        previous = app.history_store.last_translation(sid) if app.translation_enabled else None
-        with httpx.Client(timeout=httpx.Timeout(90., connect=8.)) as client:
+        with ExitStack() as resources:
+            client = None
+            if app.translation_enabled:
+                try:
+                    client = resources.enter_context(httpx.Client(timeout=httpx.Timeout(30., connect=8.)))
+                except (OSError, ValueError, httpx.HTTPError) as exc:
+                    app.translation_enabled = False
+                    app.events.put(("status", f"在线服务不可用 · 已切换到本地转写 · {service_failure(exc)}"))
+            previous = app.history_store.last_translation(sid) if client is not None else None
             for pcm, offset in iter(jobs.get, None):
                 start = app.capture_started + offset / (2 * SAMPLE_RATE)
                 end = app.capture_started + (offset + len(pcm)) / (2 * SAMPLE_RATE)
-                if app.translation_enabled:
+                if client is not None:
                     app.events.put(("status", "正在识别和翻译本段…"))
                     source, target = translate_segment(client, pcm, app.active_routes, app.route_keys,
                                                        app.events.put, previous)

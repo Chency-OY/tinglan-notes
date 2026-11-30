@@ -98,6 +98,23 @@ class SpeechBatchTests(unittest.TestCase):
         events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
         self.assertIn(("final_pair", 100., 101., "中文讲座笔记", "", 7), events)
 
+    def test_missing_http_client_file_does_not_stop_local_transcription(self):
+        app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
+        with patch("routes.httpx.Client", side_effect=FileNotFoundError("missing certificate")), \
+             patch("routes.local_transcript", return_value="仍能记下原文") as local:
+            priority_loop(app)
+        local.assert_called_once()
+        self.assertFalse(app.translation_enabled)
+        events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
+        self.assertIn(("final_pair", 100., 101., "仍能记下原文", "", 7), events)
+
+    def test_local_only_does_not_initialize_http_client(self):
+        app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
+        app.translation_enabled = False
+        with patch("routes.httpx.Client") as client, patch("routes.local_transcript", return_value="离线笔记"):
+            priority_loop(app)
+        client.assert_not_called()
+
     def test_empty_exact_minute_and_digital_silence(self):
         self.assertEqual(list(speech_batches(buffered_app(b""))), [])
         with patch("routes.translate_segment") as translate:
