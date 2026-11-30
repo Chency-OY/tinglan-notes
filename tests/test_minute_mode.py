@@ -8,7 +8,7 @@ import httpx
 import numpy as np
 
 from interpreter import FRAME_SAMPLES, SAMPLE_RATE
-from routes import MINUTE_BYTES, speech_batches, priority_loop, translate_text
+from routes import MINUTE_BYTES, speech_batches, priority_loop, translate_segment, translate_text
 
 
 def buffered_app(pcm):
@@ -103,6 +103,24 @@ class SpeechBatchTests(unittest.TestCase):
         with patch("routes.translate_segment") as translate:
             priority_loop(buffered_app(bytes(MINUTE_BYTES)))
             translate.assert_not_called()
+
+    def test_online_recognition_failure_keeps_a_local_transcript(self):
+        notifications = []
+        paths = []
+
+        def reply(request):
+            paths.append(request.url.path)
+            return httpx.Response(503)
+
+        with httpx.Client(transport=httpx.MockTransport(reply)) as client, \
+             patch("routes.local_transcript", return_value="保留下来的原文") as local:
+            pair = translate_segment(client, b"\0" * 640, ["DeepSeek"], {"deepseek_key": "test"},
+                                     notifications.append)
+        local.assert_called_once()
+        self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions"])
+        self.assertEqual(pair, ("保留下来的原文", ""))
+        self.assertIn(("source", "保留下来的原文"), notifications)
+        self.assertIn("已保留原文", notifications[-1][1])
 
     def test_latest_turn_and_context_are_separate(self):
         captured = {}

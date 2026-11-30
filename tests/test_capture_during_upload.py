@@ -96,3 +96,47 @@ class PauseDuringUploadTests(unittest.TestCase):
                 for callback in app.tk.splitlist(app.tk.call("after", "info")):
                     app.after_cancel(callback)
                 app.destroy()
+
+
+    def test_start_new_session_and_save_local_transcript_without_credentials(self):
+        cases = ((False, None), (True, None), (True, OSError("credentials unavailable")))
+        for translation_requested, credential_error in cases:
+            with self.subTest(translation_requested=translation_requested, credential_error=credential_error):
+                with (tempfile.TemporaryDirectory() as tmp,
+                      patch("ctk_app.sd.query_devices", return_value=[{"name": "Test input", "max_input_channels": 1}]),
+                      patch("ctk_app.sd.RawInputStream", return_value=Mock()),
+                      patch("ctk_app.keyring.get_password", return_value=None, side_effect=credential_error) as keys,
+                      patch("routes.local_transcript", return_value="本地笔记"),
+                      patch("routes.translate_segment") as translate):
+                    db = HistoryStore(Path(tmp) / "test.db")
+                    db.set_preference("capture_source", "mic")
+                    db.set_preference("translate_recording", str(int(translation_requested)))
+                    app = InterpreterWindow(db)
+
+                    def wait_for(condition):
+                        deadline = time.monotonic() + 5
+                        while not condition() and time.monotonic() < deadline:
+                            app.update()
+                            time.sleep(.01)
+                        self.assertTrue(condition(), app.status.get())
+
+                    try:
+                        app.orb.invoke()
+                        wait_for(lambda: app.recording)
+                        run = app.current_run
+                        self.assertEqual(db.session(run.session_id)[3], "本地转写")
+                        self.assertEqual(keys.called, translation_requested)
+                        self.assertEqual("翻译密钥不可用" in app.status.get(), translation_requested)
+                        self.assertFalse(run.translation_enabled)
+                        run.capture(b"B\x01" * SAMPLE_RATE, 0, None, None)
+                        app.orb.invoke()
+                        wait_for(run.saved.is_set)
+                        self.assertEqual([row[2:] for row in db.segments(run.session_id)], [("本地笔记", "")])
+                        translate.assert_not_called()
+                    finally:
+                        if app.recording:
+                            app.toggle()
+                        app.close_overlay()
+                        for callback in app.tk.splitlist(app.tk.call("after", "info")):
+                            app.after_cancel(callback)
+                        app.destroy()

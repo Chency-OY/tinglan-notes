@@ -65,35 +65,53 @@ def translate_text(client, provider, key, source, previous=None):
     return text
 
 
+def service_failure(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+
+
 def translate_segment(client, pcm, routes, keys, notify, previous=None):
+    recognizers = ["DeepSeek 语音识别" if name == "DeepSeek" else "本地转写" for name in routes]
+    if "本地转写" not in recognizers:
+        recognizers.append("本地转写")
     source = ""
     failures = []
-    for name in routes:
+    for recognizer in recognizers:
         try:
-            if not source and name == "Kimi 订阅":
+            if recognizer == "本地转写":
                 source = local_transcript(pcm)
-            elif not source:
+            else:
                 response = client.post("https://api.deepseek.com/v1/tools/asr",
                                        headers={"Authorization": "Bearer " + keys["deepseek_key"]},
-                                       files={"file": ("speech.wav", wav_bytes(pcm), "audio/wav")})
+                                       files={"file": ("speech.wav", wav_bytes(pcm), "audio/wav")},
+                                       timeout=httpx.Timeout(30., connect=8.))
                 response.raise_for_status()
                 source = response.json()["text"].strip()
-            if source.strip().upper() == "[BLANK_AUDIO]":
+            if source.upper() == "[BLANK_AUDIO]":
                 return "", ""
             if not source:
                 raise ValueError("未识别到文字")
-            notify(("source", source))
-            target = translate_text(client, name, keys[KEYS[name][0]], source, previous)
-            if failures:
-                notify(("status", f"{'，'.join(failures)} · 本段已切换至 {name}"))
-            else:
-                notify(("status", f"正在收音 · {name}"))
-            return source, target
+            break
         except Exception as exc:
-            reason = (f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError)
-                      else str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
-            failures.append(f"{name} {reason}")
-    notify(("status", "本段翻译失败 · " + "，".join(failures)))
+            failures.append(f"{recognizer} {service_failure(exc)}")
+
+    if not source:
+        notify(("status", "本段转写失败 · " + "，".join(failures)))
+        return "", ""
+
+    notify(("source", source))
+    for name in routes:
+        try:
+            target = translate_text(client, name, keys[KEYS[name][0]], source, previous)
+        except Exception as exc:
+            failures.append(f"{name} 翻译 {service_failure(exc)}")
+            continue
+        recognition = "本地转写 · " if recognizer == "本地转写" else ""
+        notify(("status", f"正在收音 · {recognition}{name}"))
+        return source, target
+
+    notify(("status", "本段翻译失败 · 已保留原文 · " + "，".join(failures)))
     return source, ""
 
 

@@ -1687,19 +1687,18 @@ class InterpreterWindow(ctk.CTk):
         stream = None
         keys, routes = {}, []
         if request.translation_enabled:
-            try:
-                keys = {key: keyring.get_password(SERVICE, key) for name in candidates for key in KEYS[name]}
-            except Exception:
-                request.result.put((None, None, "无法读取 Windows 凭据，请检查设置", "翻译服务"))
-                return
-            routes = [name for name in candidates if all(keys[key] for key in KEYS[name])]
-            if not routes:
-                request.result.put((None, None, "请在「翻译服务」填写密钥", "翻译服务"))
-                return
+            for name in candidates:
+                try:
+                    credentials = {key: keyring.get_password(SERVICE, key) for key in KEYS[name]}
+                except Exception:
+                    continue
+                if all(credentials.values()):
+                    keys.update(credentials)
+                    routes.append(name)
         if request.cancelled.is_set():
             request.result.put((None, None, None, None))
             return
-        run = RecordingRun(self.history_store, keys, routes, request.translation_enabled)
+        run = RecordingRun(self.history_store, keys, routes, bool(routes))
         try:
             def open_microphone(capture, blocksize=FRAME_SAMPLES):
                 return sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
@@ -1754,7 +1753,8 @@ class InterpreterWindow(ctk.CTk):
         new = sid is None
         try:
             if new:
-                sid = self.history_store.begin(run.active_routes[0], request.title or None, request.project_id)
+                provider = run.active_routes[0] if run.translation_enabled else "本地转写"
+                sid = self.history_store.begin(provider, request.title or None, request.project_id)
                 self.draft_title = ""
             else:
                 self.history_store.resume(sid)
@@ -1776,6 +1776,8 @@ class InterpreterWindow(ctk.CTk):
         if new:
             self._add_recording_row(sid, request.project_id)
         mode = "同传" if run.translation_enabled else "本地转写"
+        if request.translation_enabled and not run.translation_enabled:
+            mode += "（翻译密钥不可用）"
         self.status.set(f"正在收音 · {mode}")
         if self.view_id == request.sid:
             if new:
