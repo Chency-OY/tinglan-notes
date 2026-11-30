@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import threading
 import time
@@ -140,3 +141,65 @@ class PauseDuringUploadTests(unittest.TestCase):
                         for callback in app.tk.splitlist(app.tk.call("after", "info")):
                             app.after_cancel(callback)
                         app.destroy()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows system audio options")
+    def test_recording_switches_keep_session_and_restore_previous_source_on_failure(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("ctk_app.sd.query_devices", return_value=[{"name": "Test input", "max_input_channels": 1}]),
+              patch("ctk_app.sd.RawInputStream", side_effect=lambda **kw: Mock()) as microphone,
+              patch("ctk_app.keyring.get_password", return_value="fixture"),
+              patch("system_audio.SystemAudioStream", side_effect=lambda callback: Mock()) as system,
+              patch("system_audio.MixedAudioStream", side_effect=OSError("device busy")),
+              patch("routes.translate_segment", return_value=("第二段", "Second segment")),
+              patch("routes.local_transcript", return_value="第一段")):
+            db = HistoryStore(Path(folder) / "test.db")
+            db.set_preference("capture_source", "mic")
+            db.set_preference("translate_recording", "0")
+            app = InterpreterWindow(db)
+
+            def wait_for(condition):
+                deadline = time.monotonic() + 5
+                while not condition() and time.monotonic() < deadline:
+                    app.update()
+                    time.sleep(.01)
+                self.assertTrue(condition(), app.status.get())
+
+            try:
+                app.orb.invoke()
+                wait_for(lambda: app.recording)
+                first = app.current_run
+                sid = first.session_id
+                first.capture(b"B\x01" * SAMPLE_RATE, 0, None, None)
+                app.mode_control.invoke()
+                wait_for(lambda: app.recording and app.current_run is not first)
+                second = app.current_run
+                self.assertTrue(second.translation_enabled)
+                second.capture(b"B\x01" * SAMPLE_RATE, 0, None, None)
+                self.assertEqual(second.session_id, sid)
+                self.assertEqual(microphone.call_count, 2)
+
+                app._set_capture_source("系统声音")
+                wait_for(lambda: app.recording and app.current_run is not second)
+                self.assertEqual(app.current_run.session_id, sid)
+                self.assertEqual(system.call_count, 1)
+
+                app._set_capture_source("内外同时")
+                wait_for(lambda: app.recording and app.start_request is None and system.call_count == 2)
+                self.assertEqual(app.capture_source, "system")
+                self.assertEqual(app.source_control.get(), "系统声音")
+                self.assertEqual(app.current_run.session_id, sid)
+                self.assertIsNone(db.session(sid)[2])
+                self.assertIn("已恢复原设置", app.status.get())
+
+                app.orb.invoke()
+                wait_for(lambda: not app.pending_runs)
+                self.assertEqual(len(db.sessions()), 1)
+                self.assertEqual([row[2:] for row in db.segments(sid)],
+                                 [("第一段", ""), ("第二段", "Second segment")])
+            finally:
+                if app.recording:
+                    app.toggle()
+                app.close_overlay()
+                for callback in app.tk.splitlist(app.tk.call("after", "info")):
+                    app.after_cancel(callback)
+                app.destroy()

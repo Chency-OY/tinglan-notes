@@ -1,4 +1,6 @@
 import tempfile
+from threading import Event
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -154,6 +156,11 @@ class OverlayCaptionTests(unittest.TestCase):
                 self.assertTrue(app.translate_recording)
 
                 app.recording = True
+                app._dock_state()
+                self.assertEqual(sources.cget("state"), "normal")
+                self.assertEqual(translation.cget("state"), "normal")
+                app.recording = False
+                app.start_request = SimpleNamespace(cancelled=Event())
                 app._dock_state()
                 self.assertEqual(sources.cget("state"), "disabled")
                 self.assertEqual(translation.cget("state"), "disabled")

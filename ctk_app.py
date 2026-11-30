@@ -314,6 +314,8 @@ class CaptureStart:
     title: str
     source: str
     translation_enabled: bool
+    previous_options: tuple[str, bool] | None = None
+    switch_error: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     result: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
 
@@ -552,7 +554,7 @@ class InterpreterWindow(ctk.CTk):
         self.orb.grid(row=1, column=1, padx=3, pady=3)
 
     def _capture_controls_state(self):
-        return "disabled" if self.recording or self.start_request or self.closing else "normal"
+        return "disabled" if self.start_request or self.closing else "normal"
 
     def _capture_source_selector(self, parent):
         return ctk.CTkSegmentedButton(
@@ -571,16 +573,38 @@ class InterpreterWindow(ctk.CTk):
             fg_color="transparent", hover_color="#EEF2FB", text_color=INK, text_color_disabled=MUTED)
 
     def _set_capture_source(self, value):
-        self.capture_source = next(source for source, label in self.capture_sources.items() if label == value)
-        self.history_store.set_preference("capture_source", self.capture_source)
+        source = next(source for source, label in self.capture_sources.items() if label == value)
+        self._change_capture_options(source, self.translate_recording)
 
     def _toggle_translation(self):
-        self.translate_recording = not self.translate_recording
-        icon = self.translation_icons[self.translate_recording]
-        self.mode_control.configure(image=icon)
-        if self.overlay_recording_controls:
-            self.overlay_recording_controls[1].configure(image=icon)
-        self.history_store.set_preference("translate_recording", str(int(self.translate_recording)))
+        self._change_capture_options(self.capture_source, not self.translate_recording)
+
+    def _apply_capture_options(self, source, translate):
+        if self.capture_source != source:
+            self.capture_source = source
+            self.source_setting.set(self.capture_sources[source])
+            self.history_store.set_preference("capture_source", source)
+        if self.translate_recording != translate:
+            self.translate_recording = translate
+            icon = self.translation_icons[translate]
+            self.mode_control.configure(image=icon)
+            if self.overlay_recording_controls:
+                self.overlay_recording_controls[1].configure(image=icon)
+            self.history_store.set_preference("translate_recording", str(int(translate)))
+
+    def _change_capture_options(self, source, translate):
+        previous = self.capture_source, self.translate_recording
+        if self.recording and source != "system" and self.devices.get(self.device.get()) is None:
+            self.source_setting.set(self.capture_sources[self.capture_source])
+            self.status.set("无法切换 · 请选择可用的麦克风")
+            return
+        if (source, translate) == previous:
+            return
+        self._apply_capture_options(source, translate)
+        if self.recording:
+            sid = self.current_run.session_id
+            self._pause_capture()
+            self._start_capture(sid, previous_options=previous)
 
     def _dock_state(self):
         state = self._capture_controls_state()
@@ -1707,13 +1731,21 @@ class InterpreterWindow(ctk.CTk):
             self._dock_state()
             return
 
+        self._start_capture(self.view_id)
+
+    def _start_capture(self, sid, *, previous_options=None, switch_error=None):
         device = self.devices.get(self.device.get())
         if self.capture_source != "system" and device is None:
             self._start_failed("请选择可用的麦克风", "录制")
             return
-        request = self.start_request = CaptureStart(self.view_id, self.draft_project, self.draft_title,
-                                                    self.capture_source, self.translate_recording)
-        self.status.set(f"正在启动录制 · {self.capture_sources[request.source]}")
+        request = self.start_request = CaptureStart(sid, self.draft_project, self.draft_title,
+                                                    self.capture_source, self.translate_recording,
+                                                    previous_options, switch_error)
+        if switch_error:
+            phase = "切换失败 · 正在恢复收音"
+        else:
+            phase = "正在切换录制" if previous_options else "正在启动录制"
+        self.status.set(f"{phase} · {self.capture_sources[request.source]}")
         self._dock_state()
         candidates = list(self.priority)
         threading.Thread(target=self._open_capture, args=(request, candidates, device),
@@ -1784,7 +1816,11 @@ class InterpreterWindow(ctk.CTk):
                 self.status.set("已取消启动")
             return
         if error:
-            self._start_failed(error, tab)
+            if request.previous_options:
+                self._apply_capture_options(*request.previous_options)
+                self._start_capture(request.sid, switch_error=error)
+            else:
+                self._start_failed(error, tab)
             return
         sid = request.sid
         new = sid is None
@@ -1815,7 +1851,10 @@ class InterpreterWindow(ctk.CTk):
         mode = "同传" if run.translation_enabled else "本地转写"
         if request.translation_enabled and not run.translation_enabled:
             mode += "（翻译密钥不可用）"
-        self.status.set(f"正在收音 · {mode}")
+        status = f"正在收音 · {mode}"
+        if request.switch_error:
+            status = "切换失败 · 已恢复原设置继续收音"
+        self.status.set(status)
         if self.view_id == request.sid:
             if new:
                 self._select(sid)
@@ -1891,7 +1930,7 @@ class InterpreterWindow(ctk.CTk):
             self.pending_runs.remove(run)
             run.route_keys.clear()
             run.saved.set()  # Previous translations have reached SQLite before continuation.
-            if not self.recording and self.view_id == sid:
+            if not self.recording and self.start_request is None and self.view_id == sid:
                 self.partial = ("", "")
                 self._select(sid)
                 self.status.set(run.failure or ("已暂停收音 · 剩余文字在后台保存" if self.pending_runs else "已暂停 · 已保存"))
