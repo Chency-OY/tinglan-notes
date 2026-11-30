@@ -284,16 +284,19 @@ class RecordingRun:
     """Capture and worker state for one uninterrupted microphone interval."""
     capture = AudioBackend.capture
 
-    def __init__(self, history_store, keys, routes, translation_enabled):
+    def __init__(self, history_store, keys, routes, translation_enabled, language, asr_key):
         self.history_store = history_store
         self.route_keys = keys
         self.active_routes = routes
         self.translation_enabled = translation_enabled
+        self.language = language
+        self.asr_key = asr_key
         self.audio = queue.SimpleQueue()
         self.events = queue.SimpleQueue()
         self.stop_event = threading.Event()
         self.saved = threading.Event()
-        self.previous_saved = None
+        self.recognized = threading.Event()
+        self.previous_recognized = self.previous_saved = None
         self.session_id = None
         self.capture_started = 0.
         self.failure = ""
@@ -314,6 +317,8 @@ class CaptureStart:
     title: str
     source: str
     translation_enabled: bool
+    language: str
+    recognition_source: str
     previous_options: tuple[str, bool] | None = None
     switch_error: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
@@ -375,11 +380,17 @@ class InterpreterWindow(ctk.CTk):
         self.start_request = None
         self.current_run = None
         self.pending_runs = []
-        self.partial = ("", "")
         self.devices = {f"{i} · {d['name']}": i for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0}
         default_input = sd.default.device[0]
         preferred = next((name for name, index in self.devices.items() if index == default_input), None)
         self.device = ctk.StringVar(value=preferred or next(iter(self.devices), "无可用麦克风"))
+        self.speech_languages = {"自动": "auto", "中文": "zh", "英文": "en"}
+        language = self.history_store.preference("speech_language", "自动")
+        self.speech_language = ctk.StringVar(value=language if language in self.speech_languages else "自动")
+        self.recognition_sources = {"随翻译设置": "auto", "DeepSeek 优先": "deepseek", "仅本地": "local"}
+        recognition = self.history_store.preference("recognition_source", "随翻译设置")
+        self.recognition_source = ctk.StringVar(
+            value=recognition if recognition in self.recognition_sources else "随翻译设置")
         self.status = ctk.StringVar(value="")
         portrait = Image.open(ASSETS / "icon.png").convert("RGBA")
         self.orbs = [orb_image(portrait, active) for active in (False, True)]
@@ -793,7 +804,7 @@ class InterpreterWindow(ctk.CTk):
         self.history_store.set_preference("overlay_caption_language", self.overlay_caption_language)
         self._refresh_overlay_subtitle()
 
-    def _show_overlay_translation(self, translated, original="", *, transcript_only=False):
+    def _show_overlay_translation(self, translated, original="", *, transcript_only=False, preserve_other=False):
         translated, original = translated.strip(), original.strip()
         if transcript_only:
             self.overlay_captions = {"zh": original, "en": original}
@@ -805,7 +816,9 @@ class InterpreterWindow(ctk.CTk):
         latin = sum(char.isascii() and char.isalpha() for char in sample)
         language = "zh" if han and han >= latin else "en"
         other = "en" if language == "zh" else "zh"
-        self.overlay_captions = {language: sample, other: original if translated else ""}
+        self.overlay_captions[language] = sample
+        if not preserve_other:
+            self.overlay_captions[other] = original if translated else ""
         self._refresh_overlay_subtitle()
 
     def _refresh_overlay_subtitle(self):
@@ -1491,7 +1504,23 @@ class InterpreterWindow(ctk.CTk):
             state="disabled" if self.recording or self.start_request else "normal", font=font(12),
         )
         device_menu.pack(fill="x", padx=3, pady=(0, 4))
-        self.options = [device_menu]
+        caption(recording, "本地识别语言")
+        language_menu = ctk.CTkOptionMenu(
+            recording, variable=self.speech_language, values=list(self.speech_languages),
+            command=lambda value: self.history_store.set_preference("speech_language", value),
+            fg_color="white", button_color="#DCE5F6", button_hover_color=SELECT, text_color=INK,
+            dropdown_fg_color=PAPER, dropdown_text_color=INK,
+            state="disabled" if self.recording or self.start_request else "normal", font=font(12))
+        language_menu.pack(fill="x", padx=3, pady=(0, 4))
+        caption(recording, "语音识别")
+        recognition_menu = ctk.CTkOptionMenu(
+            recording, variable=self.recognition_source, values=list(self.recognition_sources),
+            command=lambda value: self.history_store.set_preference("recognition_source", value),
+            fg_color="white", button_color="#DCE5F6", button_hover_color=SELECT, text_color=INK,
+            dropdown_fg_color=PAPER, dropdown_text_color=INK,
+            state="disabled" if self.recording or self.start_request else "normal", font=font(12))
+        recognition_menu.pack(fill="x", padx=3, pady=(0, 4))
+        self.options = [device_menu, language_menu, recognition_menu]
 
         services = sections["翻译服务"][1]
         label(services, "翻译方向 · 中英自动互译", 12, SUB).pack(anchor="w", padx=3, pady=(9, 2))
@@ -1615,15 +1644,14 @@ class InterpreterWindow(ctk.CTk):
         self._header_state()
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
-        self.transcript.mark_set("draft", "1.0")
-        self.transcript.mark_gravity("draft", "left")
+        for mark in self.transcript.mark_names():
+            if mark.startswith("segment_"):
+                self.transcript.mark_unset(mark)
         self.transcript.configure(state="disabled")
-        segments = self.history_store.segments(sid) if sid else []
+        segments = self.history_store.segments(sid, include_ids=True) if sid else []
         self.has_text = False
-        for row in segments:
-            self._write_segment(*row, final=True, scroll=False)
-        if self.recording and sid == self.session_id and any(self.partial):
-            self._write_segment(time.time(), None, *self.partial, final=False)
+        for segment_id, *row in segments:
+            self._write_segment(*row, scroll=False, segment_id=segment_id)
         if not self.has_text:
             self.scroll.pack_forget()
             self.transcript.pack_forget()
@@ -1647,7 +1675,7 @@ class InterpreterWindow(ctk.CTk):
             self.meta.configure(text="新会话")
         self.export_btn.configure(state="normal" if info else "disabled")
 
-    def _write_segment(self, started, ended, original, translated, *, final, scroll=True):
+    def _write_segment(self, started, ended, original, translated, *, scroll=True, segment_id=None):
         box = self.transcript
         at_bottom = box.yview()[1] >= .975
         if not self.has_text:
@@ -1656,25 +1684,31 @@ class InterpreterWindow(ctk.CTk):
             box.pack(fill="both", expand=True)
             self.has_text = True
         box.configure(state="normal")
-        box.delete("draft", "end-1c")
         stamp = datetime.fromtimestamp(started).strftime("%H:%M:%S")
         if ended:
             stamp += datetime.fromtimestamp(ended).strftime("  –  %H:%M:%S")
         box.insert("end-1c", stamp + "\n", "stamp")
-        translation = translated or ("" if final else "翻译中…")
-        for text, tag in ((original, "original"), (translation, "translation")):
-            if not text:
-                continue
-            for part in re.split(r"([A-Za-z][A-Za-z0-9 ,.'’:/()!?-]*)", text):
-                if part:
-                    tags = (tag, "english") if part[0].isascii() and part[0].isalpha() else (tag,)
-                    box.insert("end-1c", part, tags)
-            box.insert("end-1c", "\n", tag)
-        if final:
-            box.mark_set("draft", "end-1c")
+        if original:
+            self._insert_transcript_text("end-1c", original, "original")
+        if segment_id is not None:
+            mark = f"segment_{segment_id}"
+            box.mark_set(mark, "end-1c")
+            box.mark_gravity(mark, "left")
+        if original:
+            box.insert("end-1c", "\n", "original")
+        if translated:
+            self._insert_transcript_text("end-1c", translated + "\n", "translation")
         box.configure(state="disabled")
         if scroll and at_bottom:
             box.see("end")
+
+    def _insert_transcript_text(self, index, text, tag):
+        box = self.transcript
+        index = box.index(index)
+        for part in reversed(re.split(r"([A-Za-z][A-Za-z0-9 ,.'’:/()!?-]*)", text)):
+            if part:
+                tags = (tag, "english") if part[0].isascii() and part[0].isalpha() else (tag,)
+                box.insert(index, part, tags)
 
     def select_session(self, sid):
         self.close_settings()
@@ -1740,6 +1774,8 @@ class InterpreterWindow(ctk.CTk):
             return
         request = self.start_request = CaptureStart(sid, self.draft_project, self.draft_title,
                                                     self.capture_source, self.translate_recording,
+                                                    self.speech_languages[self.speech_language.get()],
+                                                    self.recognition_sources[self.recognition_source.get()],
                                                     previous_options, switch_error)
         if switch_error:
             phase = "切换失败 · 正在恢复收音"
@@ -1755,19 +1791,23 @@ class InterpreterWindow(ctk.CTk):
     def _open_capture(self, request, candidates, device):
         stream = None
         keys, routes = {}, []
-        if request.translation_enabled:
-            for name in candidates:
-                try:
-                    credentials = {key: keyring.get_password(SERVICE, key) for key in KEYS[name]}
-                except Exception:
-                    continue
-                if all(credentials.values()):
-                    keys.update(credentials)
+        use_deepseek = request.recognition_source == "deepseek" or (
+            request.recognition_source == "auto" and request.translation_enabled)
+        providers = candidates if request.translation_enabled else (["DeepSeek"] if use_deepseek else [])
+        for name in providers:
+            try:
+                credentials = {key: keyring.get_password(SERVICE, key) for key in KEYS[name]}
+            except Exception:
+                continue
+            if all(credentials.values()):
+                keys.update(credentials)
+                if request.translation_enabled:
                     routes.append(name)
         if request.cancelled.is_set():
             request.result.put((None, None, None, None))
             return
-        run = RecordingRun(self.history_store, keys, routes, bool(routes))
+        asr_key = keys.get("deepseek_key") if use_deepseek else None
+        run = RecordingRun(self.history_store, keys, routes, bool(routes), request.language, asr_key)
         try:
             def open_microphone(capture, blocksize=FRAME_SAMPLES):
                 return sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
@@ -1826,7 +1866,7 @@ class InterpreterWindow(ctk.CTk):
         new = sid is None
         try:
             if new:
-                provider = run.active_routes[0] if run.translation_enabled else "本地转写"
+                provider = run.active_routes[0] if run.translation_enabled else ("DeepSeek 转写" if run.asr_key else "本地转写")
                 sid = self.history_store.begin(provider, request.title or None, request.project_id)
                 self.draft_title = ""
             else:
@@ -1839,16 +1879,16 @@ class InterpreterWindow(ctk.CTk):
         run.session_id = sid
         prior = next((r for r in reversed(self.pending_runs) if r.session_id == sid), None)
         run.previous_saved = prior.saved if prior else None
+        run.previous_recognized = prior.recognized if prior else None
         self.pending_runs.append(run)
         self.current_run = run
         if self.session_id != sid:
             self._show_overlay_translation("")
         self.session_id = sid
         self.recording = True
-        self.partial = ("", "")
         if new:
             self._add_recording_row(sid, request.project_id)
-        mode = "同传" if run.translation_enabled else "本地转写"
+        mode = "同传" if run.translation_enabled else ("DeepSeek 转写" if run.asr_key else "本地转写")
         if request.translation_enabled and not run.translation_enabled:
             mode += "（翻译密钥不可用）"
         status = f"正在收音 · {mode}"
@@ -1903,22 +1943,29 @@ class InterpreterWindow(ctk.CTk):
 
     def _receive(self, run, e):
         sid = run.session_id
-        if e[0] in ("source", "pair", "final_pair"):
-            if e[0] == "source":
-                start, end, src, dst = time.time(), None, e[1], ""
-            else:
-                _, start, end, src, dst, _ = e
-            if not (src or dst):
-                return
-            final = e[0] == "final_pair"
+        if e[0] == "final_pair":
+            _, start, end, src, dst, _ = e
+            segment_id = self.history_store.append(sid, start, end, src, dst)
             if sid == self.session_id:
-                self.partial = ("", "") if final else (src, dst)
-            if final:
-                self.history_store.append(sid, start, end, src, dst)
-                if sid == self.session_id:
-                    self._show_overlay_translation(dst, src, transcript_only=not run.translation_enabled)
+                self._show_overlay_translation(dst, src, transcript_only=not run.translation_enabled,
+                                               preserve_other=not dst)
             if self.view_id == sid:
-                self._write_segment(start, end, src, dst, final=final)
+                self._write_segment(start, end, src, dst, segment_id=segment_id)
+        elif e[0] == "translation":
+            _, last_start, _, target = e
+            segment_id = self.history_store.set_segment_translation(sid, last_start, target)
+            if segment_id is None:
+                return
+            if sid == self.session_id:
+                self._show_overlay_translation(target, preserve_other=True)
+            if self.view_id == sid and f"segment_{segment_id}" in self.transcript.mark_names():
+                box = self.transcript
+                at_bottom = box.yview()[1] >= .975
+                box.configure(state="normal")
+                self._insert_transcript_text(f"segment_{segment_id}", "\n" + target, "translation")
+                box.configure(state="disabled")
+                if at_bottom:
+                    box.see("end")
         elif e[0] == "status":
             if any(word in e[1] for word in ("失败", "中断", "错误", "overflow")):
                 run.failure = e[1]
@@ -1929,9 +1976,9 @@ class InterpreterWindow(ctk.CTk):
                 self._pause_capture()
             self.pending_runs.remove(run)
             run.route_keys.clear()
+            run.asr_key = None
             run.saved.set()  # Previous translations have reached SQLite before continuation.
             if not self.recording and self.start_request is None and self.view_id == sid:
-                self.partial = ("", "")
                 self._select(sid)
                 self.status.set(run.failure or ("已暂停收音 · 剩余文字在后台保存" if self.pending_runs else "已暂停 · 已保存"))
 

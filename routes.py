@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 import os
 import queue
+import re
 import ssl
 import subprocess
 import sys
@@ -24,7 +25,9 @@ PROMPT = ("Interpret the latest transcript from Chinese into English or English 
           "Previous turns are context only: maintain the same terminology and resolve references across "
           "segments. Translate only the latest turn. Preserve numbers, names, qualifications and negations. "
           "Do not summarize, repeat earlier material or invent missing words. Return only the translation.")
-MINUTE_BYTES = 60 * SAMPLE_RATE * 2
+ASR_CHUNK_BYTES = 8 * SAMPLE_RATE * 2
+TRANSLATION_SPAN = 20.
+TRANSLATION_IDLE = 10.
 WHISPER_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "whisper"
 
 
@@ -73,13 +76,13 @@ def deepseek_transcript(client, key, pcm, *, timeout=30.):
     return simplified_chinese(response.json()["text"].strip())
 
 
-def local_transcript(pcm):
+def local_transcript(pcm, language="auto"):
     exe = WHISPER_DIR / "whisper-cli.exe"
     model = WHISPER_DIR / "ggml-base-q5_1.bin"
     if not exe.is_file() or not model.is_file():
         raise RuntimeError("缺少本地语音模型")
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([str(exe.resolve()), "-m", str(model.resolve()), "-f", "-", "-l", "auto",
+        subprocess.run([str(exe.resolve()), "-m", str(model.resolve()), "-f", "-", "-l", language, "-mc", "0", "-sns",
                         "-otxt", "-of", "segment", "-nt", "-np", "-t", "4"], input=wav_bytes(pcm),
                        cwd=tmp, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
                        timeout=90, check=True)
@@ -151,43 +154,77 @@ def check_service_connection(provider, key):
         return False, f"无法初始化在线连接 · {service_failure(exc)}"
 
 
-def translate_segment(client, pcm, routes, keys, notify, previous=None):
-    recognizers = ["DeepSeek 语音识别" if name == "DeepSeek" else "本地转写" for name in routes]
-    if "本地转写" not in recognizers:
-        recognizers.append("本地转写")
-    source = ""
+NON_SPEECH = re.compile(
+    r"^(?:\[|\()\s*(?:music(?: playing)?|applause|silence|blank_audio|音乐|掌声|字幕(?:[:：].*)?)\s*(?:\]|\))$",
+    re.IGNORECASE,
+)
+
+
+def recognize_segment(client, pcm, keys, notify, language):
     failures = []
-    for recognizer in recognizers:
+    if client is not None and keys.get("deepseek_key"):
         try:
-            if recognizer == "本地转写":
-                source = local_transcript(pcm)
-            else:
-                source = deepseek_transcript(client, keys["deepseek_key"], pcm)
-            if source.upper() == "[BLANK_AUDIO]":
-                return "", ""
-            if not source:
-                raise ValueError("未识别到文字")
-            break
+            source = deepseek_transcript(client, keys["deepseek_key"], pcm, timeout=12.)
+            if source.upper() == "[BLANK_AUDIO]" or NON_SPEECH.fullmatch(source):
+                return ""
+            if source:
+                notify(("status", "正在收音 · DeepSeek 识别"))
+                return source
+            failures.append("DeepSeek 未返回文字")
         except Exception as exc:
-            failures.append(f"{recognizer} {service_failure(exc)}")
+            failures.append(f"DeepSeek 语音识别 {service_failure(exc)}")
 
-    if not source:
+    try:
+        source = local_transcript(pcm, language)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        failures.append(f"本地转写 {service_failure(exc)}")
         notify(("status", "本段转写失败 · " + "，".join(failures)))
-        return "", ""
+        return ""
+    notify(("status", "在线识别不可用 · 本段由本地转写" if failures else "正在收音 · 本地转写"))
+    return "\n".join(line for line in source.splitlines() if not NON_SPEECH.fullmatch(line.strip()))
 
-    notify(("source", source))
+
+def translate_paragraph(client, routes, keys, source, previous, notify):
+    failures = []
     for name in routes:
         try:
-            target = translate_text(client, name, keys[KEYS[name][0]], source, previous)
+            return translate_text(client, name, keys[KEYS[name][0]], source, previous)
         except Exception as exc:
-            failures.append(f"{name} 翻译 {service_failure(exc)}")
-            continue
-        recognition = "本地转写 · " if recognizer == "本地转写" else ""
-        notify(("status", f"正在收音 · {recognition}{name}"))
-        return source, target
-
+            failures.append(f"{name} {service_failure(exc)}")
     notify(("status", "本段翻译失败 · 已保留原文 · " + "，".join(failures)))
-    return source, ""
+    return ""
+
+
+def translate_batches(app, client, jobs):
+    if app.previous_saved is not None:
+        app.previous_saved.wait()
+    previous = app.history_store.last_translation(app.session_id)
+    pending = []
+
+    def flush():
+        nonlocal previous
+        if not pending:
+            return
+        source = " ".join(chunk[2] for chunk in pending)
+        last_start = pending[-1][0]
+        target = translate_paragraph(client, app.active_routes, app.route_keys, source, previous, app.events.put)
+        if target:
+            app.events.put(("translation", last_start, source, target))
+            previous = (source, target)
+        pending.clear()
+
+    while True:
+        try:
+            job = jobs.get(timeout=TRANSLATION_IDLE) if pending else jobs.get()
+        except queue.Empty:
+            flush()
+            continue
+        if job is None:
+            flush()
+            return
+        pending.append(job)
+        if job[1] - pending[0][0] >= TRANSLATION_SPAN:
+            flush()
 
 
 VAD_FRAME_BYTES = SAMPLE_RATE * 2 // 50  # WebRTC accepts 20 ms frames.
@@ -222,12 +259,13 @@ def speech_batches(app):
         heard_voice = heard_voice or voiced
         audio.extend(frame)
         quiet_bytes = 0 if voiced else quiet_bytes + len(frame)
-        if (heard_voice and quiet_bytes >= PAUSE_BYTES) or len(audio) >= MINUTE_BYTES:
-            yield bytes(audio), offset - len(audio)
+        if (heard_voice and quiet_bytes >= PAUSE_BYTES) or len(audio) >= ASR_CHUNK_BYTES:
+            if heard_voice:
+                yield bytes(audio), offset - len(audio)
             audio.clear()
             heard_voice = False
             quiet_bytes = 0
-    if audio:
+    if heard_voice:
         yield bytes(audio), offset - len(audio)
 
 
@@ -244,44 +282,42 @@ def priority_loop(app):
         finally:
             jobs.put(None)
 
-    # ASR, HTTP and provider retries never run on the capture or segmentation threads.
     producer = threading.Thread(target=segment_audio, daemon=True)
     producer.start()
-    try:
-        if app.previous_saved is not None:
-            app.previous_saved.wait()
-        with ExitStack() as resources:
+    translations = queue.SimpleQueue()
+    translator = None
+    with ExitStack() as resources:
+        try:
             client = None
-            if app.translation_enabled:
+            if app.translation_enabled or app.asr_key:
                 try:
                     client = resources.enter_context(online_client())
                 except (OSError, ValueError, httpx.HTTPError) as exc:
                     app.translation_enabled = False
                     app.events.put(("status", f"在线服务不可用 · 已切换到本地转写 · {service_failure(exc)}"))
-            previous = app.history_store.last_translation(sid) if client is not None else None
+            if client is not None and app.translation_enabled:
+                def translate():
+                    try:
+                        translate_batches(app, client, translations)
+                    except Exception as exc:
+                        app.events.put(("status", f"翻译中断 · 已保留原文 · {service_failure(exc)}"))
+                translator = threading.Thread(target=translate, daemon=True)
+                translator.start()
+            if app.previous_recognized is not None:
+                app.previous_recognized.wait()
             for pcm, offset in iter(jobs.get, None):
                 start = app.capture_started + offset / (2 * SAMPLE_RATE)
                 end = app.capture_started + (offset + len(pcm)) / (2 * SAMPLE_RATE)
-                if client is not None:
-                    app.events.put(("status", "正在识别和翻译本段…"))
-                    source, target = translate_segment(client, pcm, app.active_routes, app.route_keys,
-                                                       app.events.put, previous)
-                else:
-                    app.events.put(("status", "正在本地转写本段…"))
-                    target = ""
-                    try:
-                        source = local_transcript(pcm)
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                        reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                        app.events.put(("status", f"本段转写失败 · {reason}"))
-                        continue
-                    if source.upper() == "[BLANK_AUDIO]":
-                        continue
-                    app.events.put(("status", "正在收音 · 本地转写"))
-                if source or target:
-                    app.events.put(("final_pair", start, end, source, target, sid))
-                if source and target:
-                    previous = (source, target)
-    finally:
-        app.stop_event.set()
-        producer.join()
+                app.events.put(("status", "正在识别本段原文…"))
+                source = recognize_segment(client, pcm, {"deepseek_key": app.asr_key}, app.events.put, app.language)
+                if source:
+                    app.events.put(("final_pair", start, end, source, "", sid))
+                    if translator is not None:
+                        translations.put((start, end, source))
+        finally:
+            app.stop_event.set()
+            producer.join()
+            app.recognized.set()
+            if translator is not None:
+                translations.put(None)
+                translator.join()

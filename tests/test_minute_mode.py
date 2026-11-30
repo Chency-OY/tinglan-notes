@@ -8,14 +8,15 @@ import httpx
 import numpy as np
 
 from interpreter import FRAME_SAMPLES, SAMPLE_RATE
-from routes import (MINUTE_BYTES, check_service_connection, priority_loop, simplified_chinese,
-                    speech_batches, translate_segment, translate_text)
+from routes import (ASR_CHUNK_BYTES, check_service_connection, priority_loop, recognize_segment,
+                    simplified_chinese, speech_batches, translate_paragraph, translate_text)
 
 
 def buffered_app(pcm):
     app = SimpleNamespace(audio=queue.SimpleQueue(), events=queue.SimpleQueue(), stop_event=threading.Event(),
                           session_id=7, translation_enabled=True, capture_started=100., route_keys={}, active_routes=["DeepSeek"],
-                          history_store=Mock(), previous_saved=None)
+                          history_store=Mock(), previous_saved=None, previous_recognized=None,
+                          recognized=threading.Event(), language="auto", asr_key=None)
     for pos in range(0, len(pcm), FRAME_SAMPLES * 2):
         app.audio.put(pcm[pos:pos + FRAME_SAMPLES * 2])
     app.stop_event.set()
@@ -31,19 +32,19 @@ class SpeechBatchTests(unittest.TestCase):
 
     def test_quiet_speech_short_pauses_and_exact_tail(self):
         # Quiet speech below the old gate and a mid-sentence pause must all survive.
-        samples = np.full(125 * SAMPLE_RATE + 17, 150, dtype="<i2")
-        samples[15*SAMPLE_RATE:15*SAMPLE_RATE + SAMPLE_RATE//2] = 0
+        samples = np.full(19 * SAMPLE_RATE + 17, 150, dtype="<i2")
+        samples[4*SAMPLE_RATE:4*SAMPLE_RATE + SAMPLE_RATE//2] = 0
         pcm = samples.tobytes()
         batches = list(speech_batches(buffered_app(pcm)))
-        self.assertEqual([p for _, p in batches], [0, MINUTE_BYTES, 2 * MINUTE_BYTES])
+        self.assertEqual([p for _, p in batches], [0, ASR_CHUNK_BYTES, 2 * ASR_CHUNK_BYTES])
         self.assertEqual(b"".join(data for data, _ in batches), pcm)
 
-    def test_pause_at_59_seconds_keeps_every_sample_once(self):
-        samples = np.full(61 * SAMPLE_RATE, 1500, dtype="<i2")
-        samples[58*SAMPLE_RATE:59*SAMPLE_RATE] = 0
+    def test_short_pause_keeps_every_sample_once(self):
+        samples = np.full(9 * SAMPLE_RATE, 1500, dtype="<i2")
+        samples[6*SAMPLE_RATE:7*SAMPLE_RATE] = 0
         pcm = samples.tobytes()
         batches = list(speech_batches(buffered_app(pcm)))
-        self.assertEqual([offset for _, offset in batches], [0, 59 * SAMPLE_RATE * 2])
+        self.assertEqual([offset for _, offset in batches], [0, 7 * SAMPLE_RATE * 2])
         self.assertEqual(b"".join(data for data, _ in batches), pcm)
 
     def test_pause_submits_while_mic_is_open(self):
@@ -65,34 +66,51 @@ class SpeechBatchTests(unittest.TestCase):
         self.assertTrue(tail.endswith(speech))
         self.assertEqual(start + len(tail), 2*len(speech) + len(gap))
 
-    def test_context_and_timestamps_while_audio_arrives_during_translation(self):
-        first = b"\x11\x01" * (60 * SAMPLE_RATE)
-        app = buffered_app(first)
-        app.stop_event.clear()
+    def test_originals_arrive_while_paragraph_translation_is_blocked(self):
+        app = buffered_app(b"\x11\x01" * (26 * SAMPLE_RATE))
         app.history_store.last_translation.return_value = ("上一次", "Earlier")
+        entered, release = threading.Event(), threading.Event()
         contexts = []
-        def translate(client, pcm, routes, keys, notify, previous):
-            contexts.append(previous)
+
+        def translate(client, routes, keys, source, previous, notify):
+            contexts.append((source, previous))
             if len(contexts) == 1:
-                app.audio.put(b"\x20\x01" * (3 * SAMPLE_RATE))
-                app.stop_event.set()
-                return "胰岛素", "insulin"
-            return "它", "it"
-        with patch("routes.translate_segment", side_effect=translate):
-            priority_loop(app)
-        self.assertEqual(contexts, [("上一次", "Earlier"), ("胰岛素", "insulin")])
-        pairs = []
-        while not app.events.empty():
-            event = app.events.get()
-            if event[0] == "final_pair":
-                pairs.append(event)
-        self.assertEqual([(e[1],e[2],e[5]) for e in pairs], [(100.,160.,7),(160.,163.,7)])
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return "First paragraph"
+            return "Last paragraph"
+
+        with patch("routes.online_client"), patch("routes.recognize_segment", side_effect=["甲", "乙", "丙", "丁"]), \
+             patch("routes.translate_paragraph", side_effect=translate):
+            worker = threading.Thread(target=priority_loop, args=(app,))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(app.recognized.wait(5))
+                originals = []
+                while not app.events.empty():
+                    event = app.events.get()
+                    if event[0] == "final_pair":
+                        originals.append(event)
+                self.assertEqual([item[3] for item in originals], ["甲", "乙", "丙", "丁"])
+                self.assertEqual([(item[1],item[2]) for item in originals],
+                                 [(100.,108.), (108.,116.), (116.,124.), (124.,126.)])
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(contexts, [("甲 乙 丙", ("上一次", "Earlier")),
+                                    ("丁", ("甲 乙 丙", "First paragraph"))])
+        translations = [event for event in iter(lambda: app.events.get_nowait()
+                                                if not app.events.empty() else None, None)
+                        if event[0] == "translation"]
+        self.assertEqual([event[1] for event in translations], [116., 124.])
 
     def test_transcription_only_saves_source_without_translation(self):
         app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
         app.translation_enabled = False
         with patch("routes.local_transcript", return_value="中文讲座笔记") as recognition, \
-             patch("routes.translate_segment") as translation:
+             patch("routes.translate_paragraph") as translation:
             priority_loop(app)
         recognition.assert_called_once()
         translation.assert_not_called()
@@ -116,10 +134,22 @@ class SpeechBatchTests(unittest.TestCase):
             priority_loop(app)
         client.assert_not_called()
 
+    def test_deepseek_recognition_can_run_without_translation(self):
+        app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
+        app.translation_enabled = False
+        app.asr_key = "fixture"
+        with patch("routes.online_client"), patch("routes.deepseek_transcript", return_value="在线转写原文") as recognition, \
+             patch("routes.translate_paragraph") as translation:
+            priority_loop(app)
+        recognition.assert_called_once()
+        translation.assert_not_called()
+        events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
+        self.assertIn(("final_pair", 100., 101., "在线转写原文", "", 7), events)
+
     def test_empty_exact_minute_and_digital_silence(self):
         self.assertEqual(list(speech_batches(buffered_app(b""))), [])
-        with patch("routes.translate_segment") as translate:
-            priority_loop(buffered_app(bytes(MINUTE_BYTES)))
+        with patch("routes.translate_paragraph") as translate:
+            priority_loop(buffered_app(bytes(ASR_CHUNK_BYTES)))
             translate.assert_not_called()
 
     def test_online_recognition_failure_keeps_a_local_transcript(self):
@@ -132,13 +162,17 @@ class SpeechBatchTests(unittest.TestCase):
 
         with httpx.Client(transport=httpx.MockTransport(reply)) as client, \
              patch("routes.local_transcript", return_value="保留下来的原文") as local:
-            pair = translate_segment(client, b"\0" * 640, ["DeepSeek"], {"deepseek_key": "test"},
-                                     notifications.append)
-        local.assert_called_once()
+            source = recognize_segment(client, b"\0" * 640, {"deepseek_key": "test"}, notifications.append, "zh")
+            target = translate_paragraph(client, ["DeepSeek"], {"deepseek_key": "test"}, source, None,
+                                         notifications.append)
+        local.assert_called_once_with(b"\0" * 640, "zh")
         self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions"])
-        self.assertEqual(pair, ("保留下来的原文", ""))
-        self.assertIn(("source", "保留下来的原文"), notifications)
+        self.assertEqual((source, target), ("保留下来的原文", ""))
         self.assertIn("已保留原文", notifications[-1][1])
+
+    def test_ignores_whisper_music_and_subtitle_markers(self):
+        with patch("routes.local_transcript", return_value="[MUSIC PLAYING]\n(字幕: 测试)\n可用原文"):
+            self.assertEqual(recognize_segment(None, b"", {}, lambda event: None, "zh"), "可用原文")
 
     def test_connection_probes_distinguish_speech_and_translation(self):
         paths = []

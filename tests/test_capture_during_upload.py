@@ -23,19 +23,21 @@ class PauseDuringUploadTests(unittest.TestCase):
                 if len(cut) == 2:
                     second_ready.set()
                 yield pcm, offset
-        def translate(client, pcm, providers, keys, notify, previous):
-            uploads.append(pcm)
+        def translate(client, providers, keys, source, previous, notify):
+            uploads.append(source)
             if len(uploads) == 1:
                 entered.set()
                 if not release.wait(12):
                     raise TimeoutError("test upload")
-            return f"Class {len(uploads)}", f"课堂 {len(uploads)}"
+            return f"课堂 {len(uploads)}"
 
         with tempfile.TemporaryDirectory() as tmp, patch("ctk_app.sd.query_devices", return_value=[
                 {"name":"Test input","max_input_channels":1}]), patch("ctk_app.keyring.get_password",return_value="fixture"), \
                 patch("ctk_app.sd.RawInputStream", side_effect=lambda **kw: Mock()), \
                 patch("routes.speech_batches", side_effect=observe_batches), \
-                patch("routes.translate_segment", side_effect=translate), patch("routes.webrtcvad.Vad") as vad:
+                patch("routes.online_client"), patch("routes.TRANSLATION_IDLE", .05), \
+                patch("routes.deepseek_transcript", side_effect=["Class 1", "Class 2", "Class 3"]), \
+                patch("routes.translate_paragraph", side_effect=translate), patch("routes.webrtcvad.Vad") as vad:
             vad.return_value.is_speech.side_effect = lambda frame, rate: frame.startswith(b"B")
             db = HistoryStore(Path(tmp) / "test.db")
             db.set_preference("capture_source", "mic")
@@ -83,7 +85,7 @@ class PauseDuringUploadTests(unittest.TestCase):
                 self.assertIs(app.current_run,later)
                 app.toggle()
                 wait_for(lambda: not app.pending_runs)
-                self.assertEqual(uploads,[speech + silence, weak + speech + silence, speech])
+                self.assertEqual(uploads,["Class 1", "Class 2", "Class 3"])
                 self.assertEqual([r[2] for r in db.segments(sid)],["Class 1","Class 2","Class 3"])
                 self.assertTrue(app.transcript.tag_ranges("english"))
                 self.assertEqual(app.transcript.tag_cget("original","font"),app.transcript.tag_cget("translation","font"))
@@ -108,7 +110,9 @@ class PauseDuringUploadTests(unittest.TestCase):
                       patch("ctk_app.sd.RawInputStream", return_value=Mock()),
                       patch("ctk_app.keyring.get_password", return_value=None, side_effect=credential_error) as keys,
                       patch("routes.local_transcript", return_value="本地笔记"),
-                      patch("routes.translate_segment") as translate):
+                      patch("routes.translate_paragraph") as translate,
+                      patch("routes.webrtcvad.Vad") as vad):
+                    vad.return_value.is_speech.side_effect = lambda frame, rate: any(frame)
                     db = HistoryStore(Path(tmp) / "test.db")
                     db.set_preference("capture_source", "mic")
                     db.set_preference("translate_recording", str(int(translation_requested)))
@@ -150,8 +154,12 @@ class PauseDuringUploadTests(unittest.TestCase):
               patch("ctk_app.keyring.get_password", return_value="fixture"),
               patch("system_audio.SystemAudioStream", side_effect=lambda callback: Mock()) as system,
               patch("system_audio.MixedAudioStream", side_effect=OSError("device busy")),
-              patch("routes.translate_segment", return_value=("第二段", "Second segment")),
-              patch("routes.local_transcript", return_value="第一段")):
+              patch("routes.online_client"),
+              patch("routes.deepseek_transcript", return_value="第二段"),
+              patch("routes.translate_paragraph", return_value="Second segment"),
+              patch("routes.local_transcript", return_value="第一段"),
+              patch("routes.webrtcvad.Vad") as vad):
+            vad.return_value.is_speech.side_effect = lambda frame, rate: any(frame)
             db = HistoryStore(Path(folder) / "test.db")
             db.set_preference("capture_source", "mic")
             db.set_preference("translate_recording", "0")

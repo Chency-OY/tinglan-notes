@@ -98,15 +98,26 @@ class HistoryStore:
 
     def append(self, session_id: int, started: float, ended: float, source: str, target: str):
         with self.connect() as db:
-            db.execute("INSERT INTO segments(session_id,started,ended,source,target) VALUES (?,?,?,?,?)", (session_id, started, ended, source, target))
+            cursor = db.execute("INSERT INTO segments(session_id,started,ended,source,target) VALUES (?,?,?,?,?)", (session_id, started, ended, source, target))
+            return cursor.lastrowid
+
+    def set_segment_translation(self, session_id, started, target):
+        with self.connect() as db:
+            row = db.execute("""
+                UPDATE segments SET target=? WHERE id=(
+                    SELECT id FROM segments WHERE session_id=? AND started=? ORDER BY id DESC LIMIT 1
+                ) RETURNING id
+            """, (target, session_id, started)).fetchone()
+            return row[0] if row else None
 
     def sessions(self):
         with self.connect() as db:
             return db.execute("SELECT id,started,ended,provider FROM sessions ORDER BY started DESC").fetchall()
 
-    def segments(self, session_id: int):
+    def segments(self, session_id: int, *, include_ids=False):
+        fields = "id,started,ended,source,target" if include_ids else "started,ended,source,target"
         with self.connect() as db:
-            return db.execute("SELECT started,ended,source,target FROM segments WHERE session_id=? ORDER BY id", (session_id,)).fetchall()
+            return db.execute(f"SELECT {fields} FROM segments WHERE session_id=? ORDER BY id", (session_id,)).fetchall()
 
     def last_translation(self, session_id: int):
         with self.connect() as db:
