@@ -23,18 +23,23 @@ from routes import (KEYS, check_service_connection, priority_loop, priority_orde
                     service_failure, translate_session)
 from window_chrome import WindowsTitleStrip, main_frame_handle, show_main_on_taskbar
 
-PAPER = "#FAFBFE"
-SIDE = "#EEF2FB"
-INK = "#303B59"
-SUB = "#596884"
-MUTED = "#657490"
-ACCENT = "#6278AC"
-SELECT = "#DDE6F8"
-BORDER = "#DEE5F2"
-SCROLL_TRACK = "#E6ECF7"
-SCROLL_THUMB = "#788FBE"
-SCROLL_HOVER = "#536D9E"
-ROW_HOVER = "#E4EBF8"
+PAPER = ("#FAFBFE", "#191E28")
+SIDE = ("#EEF2FB", "#202734")
+CARD = ("#FFFFFF", "#252D3B")
+INSET = ("#F7F9FD", "#1E2633")
+INK = ("#303B59", "#E4EAF5")
+SUB = ("#596884", "#BBC7DC")
+MUTED = ("#657490", "#A6B3CB")
+ACCENT = ("#6278AC", "#A7BAEC")
+SELECT = ("#DDE6F8", "#35486A")
+BORDER = ("#DEE5F2", "#3B485E")
+SCROLL_TRACK = ("#E6ECF7", "#262F3E")
+SCROLL_THUMB = ("#788FBE", "#657C9F")
+SCROLL_HOVER = ("#536D9E", "#8BA4CF")
+ROW_HOVER = ("#E4EBF8", "#2E3A50")
+SELECT_HOVER = ("#CCDAF4", "#41587D")
+DANGER = ("#A24460", "#F0A4BB")
+DANGER_HOVER = ("#FAEDF2", "#472B39")
 FONT = "Microsoft YaHei UI"
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 
@@ -98,6 +103,10 @@ def move_overlay_window(window, x, y):
     user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015)  # Keep size, stacking order and focus.
 
 
+def native_color(colors):
+    return colors[ctk.get_appearance_mode() == "Dark"]
+
+
 def font(size, bold=False, family=FONT):
     return ctk.CTkFont(family=family, size=size, weight="bold" if bold else "normal")
 
@@ -113,35 +122,44 @@ def button(parent, text, command, width=32, *, symbol=False, fill="transparent",
 
 
 def translation_indicator(enabled):
-    image = Image.new("RGBA", (144, 72))
-    draw = ImageDraw.Draw(image)
-    track = "#DCEFE8" if enabled else "#E9EDF2"
-    draw.rounded_rectangle((1, 1, 142, 70), radius=35, fill=track)
-    if enabled:
-        draw.ellipse((82, 10, 133, 61), fill="#33876F")
-    else:
-        draw.ellipse((10, 10, 61, 61), fill="#FFFFFF", outline="#8592A3", width=4)
-    return ctk.CTkImage(light_image=image, size=(36, 18))
+    def draw_switch(dark):
+        image = Image.new("RGBA", (144, 72))
+        draw = ImageDraw.Draw(image)
+        track = ("#DCEFE8", "#25473F") if enabled else ("#E9EDF2", "#303B4C")
+        draw.rounded_rectangle((1, 1, 142, 70), radius=35, fill=track[dark])
+        if enabled:
+            draw.ellipse((82, 10, 133, 61), fill=("#33876F", "#74C3AC")[dark])
+        else:
+            draw.ellipse((10, 10, 61, 61), fill=("#FFFFFF", "#C1CAD8")[dark],
+                         outline=("#8592A3", "#717F93")[dark], width=4)
+        return image
+
+    return ctk.CTkImage(draw_switch(False), draw_switch(True), size=(36, 18))
 
 
 def orb_image(portrait, recording):
-    # Supersample the portrait, surrounding ring and small play/pause badge as one button.
     size = 240
-    im = Image.new("RGBA", (size, size))
-    draw = ImageDraw.Draw(im)
-    draw.ellipse((5, 8, 235, 238), fill="#DDE5F7")
-    draw.ellipse((6, 2, 234, 230), fill="#FFFFFF", outline="#8599CA" if recording else "#C7D4EF", width=6)
-    draw.ellipse((18, 14, 222, 218), fill="#E5EBFF")
     face = ImageOps.contain(portrait, (184, 184), Image.Resampling.LANCZOS)
-    im.alpha_composite(face, ((size - face.width) // 2, 22))
-    draw.ellipse((158, 151, 234, 227), fill="#AD637D" if recording else ACCENT, outline="#FFFFFF", width=7)
-    if recording:
-        for x in (183, 199):
-            draw.rounded_rectangle((x, 176, x + 8, 202), radius=3, fill="white")
-    else:
-        draw.polygon([(188, 175), (188, 204), (209, 190)], fill="white")
-    return ctk.CTkImage(im, size=(60, 60))
 
+    def draw_orb(dark):
+        im = Image.new("RGBA", (size, size))
+        draw = ImageDraw.Draw(im)
+        draw.ellipse((5, 8, 235, 238), fill=("#DDE5F7", "#191F2B")[dark])
+        ring = ("#8599CA", "#A8BAE7") if recording else ("#C7D4EF", "#596E9A")
+        rim = ("#FFFFFF", "#2A3650")[dark]
+        draw.ellipse((6, 2, 234, 230), fill=rim, outline=ring[dark], width=6)
+        draw.ellipse((18, 14, 222, 218), fill=("#E5EBFF", "#323F5C")[dark])
+        im.alpha_composite(face, ((size - face.width) // 2, 22))
+        badge = ("#AD637D", "#99526F") if recording else ("#6278AC", "#546D9E")
+        draw.ellipse((158, 151, 234, 227), fill=badge[dark], outline=rim, width=7)
+        if recording:
+            for x in (183, 199):
+                draw.rounded_rectangle((x, 176, x + 8, 202), radius=3, fill="white")
+        else:
+            draw.polygon([(188, 175), (188, 204), (209, 190)], fill="white")
+        return im
+
+    return ctk.CTkImage(draw_orb(False), draw_orb(True), size=(60, 60))
 
 def wave_image():
     im = Image.new("RGBA", (360, 128))
@@ -155,37 +173,47 @@ def wave_image():
 
 
 def sidebar_icon():
-    im = Image.new("RGBA", (88, 88))
-    pen = ImageDraw.Draw(im)
-    pen.rounded_rectangle((8, 14, 80, 74), radius=15, outline="#898E97", width=6)
-    pen.line((32, 17, 32, 71), fill="#898E97", width=5)
-    return ctk.CTkImage(im, size=(22, 22))
+    def draw_icon(color):
+        im = Image.new("RGBA", (88, 88))
+        pen = ImageDraw.Draw(im)
+        pen.rounded_rectangle((8, 14, 80, 74), radius=15, outline=color, width=6)
+        pen.line((32, 17, 32, 71), fill=color, width=5)
+        return im
+
+    return ctk.CTkImage(draw_icon("#898E97"), draw_icon(MUTED[1]), size=(22, 22))
 
 
 def sidebar_glyph(glyph):
-    image = Image.new("RGBA", (64, 64))
-    pen = ImageDraw.Draw(image)
-    try:
-        face = ImageFont.truetype("segmdl2.ttf", 48)
-        bounds = face.getbbox(glyph)
-        pen.text(((64 - bounds[2] - bounds[0]) / 2, (64 - bounds[3] - bounds[1]) / 2),
-                 glyph, font=face, fill=SUB)
-    except OSError:
-        pen.rounded_rectangle((12, 12, 52, 52), radius=10, outline=SUB, width=4)
-    return ctk.CTkImage(image, size=(16, 16))
+    def draw_glyph(color):
+        image = Image.new("RGBA", (64, 64))
+        pen = ImageDraw.Draw(image)
+        try:
+            face = ImageFont.truetype("segmdl2.ttf", 48)
+            bounds = face.getbbox(glyph)
+            pen.text(((64 - bounds[2] - bounds[0]) / 2, (64 - bounds[3] - bounds[1]) / 2),
+                     glyph, font=face, fill=color)
+        except OSError:
+            pen.rounded_rectangle((12, 12, 52, 52), radius=10, outline=color, width=4)
+        return image
+
+    return ctk.CTkImage(draw_glyph(SUB[0]), draw_glyph(SUB[1]), size=(16, 16))
 
 
 def project_icon(opened=False):
-    image = Image.new("RGBA", (64, 64))
-    pen = ImageDraw.Draw(image)
-    pen.line([(8, 49), (8, 19), (12, 15), (25, 15), (31, 21), (52, 21),
-              (56, 25), (56, 49), (52, 53), (12, 53), (8, 49)],
-             fill=SUB, width=4, joint="curve")
-    if opened:
-        pen.polygon([(9, 51), (17, 33), (60, 33), (54, 51), (50, 54), (12, 54)], fill=SIDE)
-        pen.line([(9, 51), (17, 33), (60, 33), (54, 51), (50, 54), (12, 54), (9, 51)],
-                 fill=SUB, width=4, joint="curve")
-    return ctk.CTkImage(image, size=(17, 17))
+    def draw_folder(dark):
+        image = Image.new("RGBA", (64, 64))
+        pen = ImageDraw.Draw(image)
+        ink = SUB[dark]
+        pen.line([(8, 49), (8, 19), (12, 15), (25, 15), (31, 21), (52, 21),
+                  (56, 25), (56, 49), (52, 53), (12, 53), (8, 49)],
+                 fill=ink, width=4, joint="curve")
+        if opened:
+            pen.polygon([(9, 51), (17, 33), (60, 33), (54, 51), (50, 54), (12, 54)], fill=SIDE[dark])
+            pen.line([(9, 51), (17, 33), (60, 33), (54, 51), (50, 54), (12, 54), (9, 51)],
+                     fill=ink, width=4, joint="curve")
+        return image
+
+    return ctk.CTkImage(draw_folder(False), draw_folder(True), size=(17, 17))
 
 
 class RecordOrb(tk.Canvas):
@@ -195,8 +223,11 @@ class RecordOrb(tk.Canvas):
         size = round(60 * scale)
         super().__init__(parent, width=size, height=size, bg=background, borderwidth=0,
                          highlightthickness=0, takefocus=on_drag is None, cursor="hand2")
-        self.images = [orb.create_scaled_photo_image(scale, "light") for orb in orbs]
-        self.face = self.create_image(0, 0, anchor="nw", image=self.images[0])
+        self.orbs = orbs
+        self.scale = scale
+        self.recording = False
+        self.face = self.create_image(0, 0, anchor="nw")
+        self.update_appearance()
         self.command = command
         self.on_drag = on_drag
         self.on_drop = on_drop
@@ -208,7 +239,13 @@ class RecordOrb(tk.Canvas):
         self.bind("<Return>", lambda _: self.invoke())
         self.bind("<space>", lambda _: self.invoke())
 
+    def update_appearance(self):
+        mode = ctk.get_appearance_mode().lower()
+        self.images = [orb.create_scaled_photo_image(self.scale, mode) for orb in self.orbs]
+        self.itemconfigure(self.face, image=self.images[int(self.recording)])
+
     def set_state(self, recording, enabled):
+        self.recording = recording
         self.enabled = enabled
         self.itemconfigure(self.face, image=self.images[int(recording)])
 
@@ -256,14 +293,16 @@ class OverlayCaption(ctk.CTkFrame):
     WIDTH = 460
 
     def __init__(self, parent, chroma, scale):
-        fill = "#F9FAFE"
-        super().__init__(parent, fg_color=fill, bg_color=chroma, border_width=1,
+        super().__init__(parent, fg_color=CARD, bg_color=chroma, border_width=1,
                          border_color=BORDER, corner_radius=14)
         self.scale = scale
         self.pad_x = round(16 * scale)
         self.pad_y = round(10 * scale)
-        self.body = tk.Label(self, bg=fill, fg=INK, anchor="nw", justify="left",
-                             borderwidth=0, padx=0, pady=0)
+        self.body = tk.Label(self, anchor="nw", justify="left", borderwidth=0, padx=0, pady=0)
+        self.update_appearance()
+
+    def update_appearance(self):
+        self.body.configure(bg=native_color(CARD), fg=native_color(INK))
 
     def show(self, text, width, max_height, y):
         text_width = max(1, width - 2 * self.pad_x)
@@ -300,6 +339,7 @@ class RecordingRun:
         self.previous_recognized = self.previous_saved = None
         self.session_id = None
         self.capture_started = 0.
+        self.awaiting_translation = {}
         self.failure = ""
         self.translation_issue = ""
 
@@ -330,7 +370,7 @@ class CaptureStart:
 class InterpreterWindow(ctk.CTk):
 
     def __init__(self, history_store=None):
-        ctk.set_appearance_mode("light")
+        ctk.set_appearance_mode("system")
         super().__init__(fg_color=PAPER)
         self.withdraw()
         self.title(APP_TITLE)
@@ -373,9 +413,12 @@ class InterpreterWindow(ctk.CTk):
         self.export_results = queue.Queue()
         self.exporting_project = False
         self.translation_session = None
+        self.translation_blocks_capture = False
         self.translation_results = queue.SimpleQueue()
         self.translation_cancelled = threading.Event()
         self.translation_progress = ""
+        self.backfill_locations = {}
+        self.current_backfill_first = None
         self.desktop_folder = desktop_folder()
         self.export_folder = ctk.StringVar(value=str(self.desktop_folder))
         old_zoom = self._bounded_preference("subtitle_zoom", 100, 70, 180)
@@ -432,8 +475,10 @@ class InterpreterWindow(ctk.CTk):
         self.bind("<Control-MouseWheel>", self._zoom)
         self.set_panel("history")
         if self.title_strip is not None:
-            self.title_strip.install_resize_handles(PAPER, SIDE)
+            self.title_strip.install_resize_handles(native_color(PAPER), native_color(SIDE))
             self.title_strip.set_sidebar_visible(True)
+        self._displayed_appearance = None
+        self._refresh_system_theme()
         self.bind("<Escape>", self._escape)
         self.bind("<Button-1>", self._outside_row_menu, add="+")
         self.bind("<MouseWheel>", self._scroll_outside_row_menu, add="+")
@@ -444,6 +489,26 @@ class InterpreterWindow(ctk.CTk):
             self.after_idle(self._ensure_taskbar_window)
         self.after_idle(self.update_overlay)
         self.after(80, self.poll)
+
+    def _windows_set_titlebar_color(self, color_mode):
+        if getattr(self, "title_strip", None) is None:
+            super()._windows_set_titlebar_color(color_mode)
+
+    def _refresh_system_theme(self):
+        mode = ctk.get_appearance_mode()
+        if mode == self._displayed_appearance:
+            return
+        self._displayed_appearance = mode
+        self.transcript.configure(bg=native_color(PAPER), fg=native_color(INK),
+                                  selectbackground=native_color(SELECT), selectforeground=native_color(INK))
+        self._size_fonts()
+        self.orb.configure(bg=native_color(PAPER))
+        self.orb.update_appearance()
+        if self.title_strip is not None:
+            self.title_strip.update_appearance(mode == "Dark", native_color(PAPER), native_color(SIDE))
+        if self.overlay is not None:
+            self.float_canvas.update_appearance()
+            self.overlay_caption.update_appearance()
 
     def _ensure_taskbar_window(self):
         if not self.closing:
@@ -461,7 +526,7 @@ class InterpreterWindow(ctk.CTk):
         self.export_btn.pack(side="right", padx=(3, 4))
         self.session_translate_btn = button(bar, "翻译 ▾", self._session_translation_menu, 50)
         self.session_translate_btn.pack(side="right", padx=(3, 0))
-        sizes = ctk.CTkFrame(bar, fg_color="#EDF2FB", corner_radius=8)
+        sizes = ctk.CTkFrame(bar, fg_color=SIDE, corner_radius=8)
         sizes.pack(side="right", padx=(6, 0))
         self.size_down = button(sizes, "−", lambda: self.set_subtitle_size(self.subtitle_size - 1), 23)
         self.size_down.configure(height=26, border_spacing=0, font=font(15, bold=True, family="Segoe UI"), text_color=INK)
@@ -478,7 +543,7 @@ class InterpreterWindow(ctk.CTk):
         self.heading = label(title_box, "", 16, bold=True, anchor="w")
         self.heading.pack(fill="x")
         self.heading.bind("<Double-Button-1>", lambda _: self.edit_title())
-        self.title_entry = ctk.CTkEntry(title_box, height=26, fg_color="white", border_color=BORDER, text_color=INK)
+        self.title_entry = ctk.CTkEntry(title_box, height=26, fg_color=CARD, border_color=BORDER, text_color=INK)
         self.title_entry.bind("<Return>", lambda _: self.finish_title())
         self.title_entry.bind("<Escape>", lambda _: self.cancel_title())
         self.meta = label(title_box, "", 10, MUTED, anchor="w")
@@ -493,9 +558,10 @@ class InterpreterWindow(ctk.CTk):
         self.empty_title.pack(pady=(8, 4))
         self.empty_hint = label(self.empty, "", color=MUTED)
         self.empty_hint.pack()
-        self.transcript = tk.Text(self.body, bg=PAPER, fg=INK, relief="flat", borderwidth=0,
+        self.transcript = tk.Text(self.body, bg=native_color(PAPER), fg=native_color(INK),
+                                  relief="flat", borderwidth=0,
                                   highlightthickness=0, wrap="word", padx=12, pady=8, cursor="arrow",
-                                  selectbackground=SELECT, state="disabled", width=1, height=1)
+                                  selectbackground=native_color(SELECT), state="disabled", width=1, height=1)
         self.scroll = ctk.CTkScrollbar(self.body, width=13, border_spacing=2,
                                        fg_color=SCROLL_TRACK, button_color=SCROLL_THUMB,
                                        button_hover_color=SCROLL_HOVER, minimum_pixel_length=28,
@@ -511,7 +577,8 @@ class InterpreterWindow(ctk.CTk):
             ("original", self.subtitle_size, SUB, 0, 4),
             ("translation", self.subtitle_size, INK, 0, 12),
         ):
-            box.tag_configure(tag, font=(FONT, size, "normal"), foreground=color, spacing1=before, spacing3=after)
+            box.tag_configure(tag, font=(FONT, size, "normal"), foreground=native_color(color),
+                              spacing1=before, spacing3=after)
         box.tag_configure("english", font=(FONT, self.subtitle_size + 1, "normal"))
         box.tag_raise("english")
 
@@ -557,7 +624,9 @@ class InterpreterWindow(ctk.CTk):
         dock.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 13))
         dock.grid_columnconfigure(0, weight=1)
         self.notice = label(dock, "", 11, ACCENT, anchor="w", textvariable=self.status)
-        self.notice.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 3))
+        self.notice.grid(row=0, column=0, sticky="ew", padx=8, pady=(0, 3))
+        self.backfill_link = button(dock, "查看补翻", self._show_backfill_result, 70, fill=SIDE)
+        self.backfill_link.configure(height=25)
         strip = ctk.CTkFrame(dock, fg_color="transparent")
         strip.grid(row=1, column=0, sticky="ew", padx=(4, 6))
         self.source_control = self._capture_source_selector(strip)
@@ -570,7 +639,7 @@ class InterpreterWindow(ctk.CTk):
         self.action.pack(side="left")
         self.live_link = button(self.record_options, "回到录制", lambda: self.select_session(self.session_id),
                                 68, fill=SELECT)
-        self.orb = RecordOrb(dock, self.orbs, self.main._get_widget_scaling(), PAPER, self.toggle)
+        self.orb = RecordOrb(dock, self.orbs, self.main._get_widget_scaling(), native_color(PAPER), self.toggle)
         self.orb.grid(row=1, column=1, padx=3, pady=3)
 
     def _capture_controls_state(self):
@@ -580,9 +649,9 @@ class InterpreterWindow(ctk.CTk):
         return ctk.CTkSegmentedButton(
             parent, values=list(self.capture_sources.values()), variable=self.source_setting,
             command=self._set_capture_source, state=self._capture_controls_state(),
-            font=font(12), height=29, corner_radius=9, fg_color="#EEF2FB",
-            selected_color=SELECT, selected_hover_color="#CCDAF4",
-            unselected_color="#EEF2FB", unselected_hover_color="#E5ECF9",
+            font=font(12), height=29, corner_radius=9, fg_color=SIDE,
+            selected_color=SELECT, selected_hover_color=SELECT_HOVER,
+            unselected_color=SIDE, unselected_hover_color=ROW_HOVER,
             text_color=INK, text_color_disabled=MUTED)
 
     def _translation_toggle(self, parent):
@@ -590,7 +659,7 @@ class InterpreterWindow(ctk.CTk):
             parent, text="翻译", font=font(12), image=self.translation_icons[self.translate_recording],
             command=self._toggle_translation, state=self._capture_controls_state(),
             compound="left", anchor="w", width=84, height=28, corner_radius=6, border_spacing=4,
-            fg_color="transparent", hover_color="#EEF2FB", text_color=INK, text_color_disabled=MUTED)
+            fg_color="transparent", hover_color=ROW_HOVER, text_color=INK, text_color_disabled=MUTED)
 
     def _set_capture_source(self, value):
         source = next(source for source, label in self.capture_sources.items() if label == value)
@@ -693,8 +762,7 @@ class InterpreterWindow(ctk.CTk):
         if self.closing:
             return
         self._close_overlay_menu()
-        surface = "#FFFFFF"
-        chroma = "#FF00FF" if sys.platform == "win32" else surface
+        chroma = "#FF00FF" if sys.platform == "win32" else native_color(CARD)
         menu = self.overlay_menu = tk.Toplevel(self.overlay, background=chroma)
         menu.withdraw()
         menu.overrideredirect(True)
@@ -703,10 +771,10 @@ class InterpreterWindow(ctk.CTk):
             menu.attributes("-toolwindow", True)
             menu.attributes("-transparentcolor", chroma)
 
-        card = ctk.CTkFrame(menu, bg_color=chroma, fg_color=surface, border_color=BORDER,
+        card = ctk.CTkFrame(menu, bg_color=chroma, fg_color=CARD, border_color=BORDER,
                             border_width=1, corner_radius=14)
         card.pack(fill="both", expand=True)
-        settings = ctk.CTkFrame(card, fg_color="#F7F9FD", corner_radius=10)
+        settings = ctk.CTkFrame(card, fg_color=INSET, corner_radius=10)
         settings.pack(fill="x", padx=7, pady=(7, 2))
         label(settings, "录制音源", 11, SUB, anchor="w").pack(anchor="w", padx=8, pady=(6, 3))
         source_control = self._capture_source_selector(settings)
@@ -717,10 +785,10 @@ class InterpreterWindow(ctk.CTk):
 
         caption_action = "隐藏字幕" if self.overlay_caption_enabled else "显示字幕"
         language_action = "切换到中文字幕" if self.overlay_caption_language == "en" else "切换到英文字幕"
-        choices = ((caption_action, self.toggle_overlay_caption, INK, "#EEF2FB"),
-                   (language_action, self._switch_overlay_caption_language, INK, "#EEF2FB"),
-                   ("关闭悬浮球", self.hide_overlay, INK, "#EEF2FB"),
-                   ("退出", self.close, "#A24460", "#FAEDF2"))
+        choices = ((caption_action, self.toggle_overlay_caption, INK, ROW_HOVER),
+                   (language_action, self._switch_overlay_caption_language, INK, ROW_HOVER),
+                   ("关闭悬浮球", self.hide_overlay, INK, ROW_HOVER),
+                   ("退出", self.close, DANGER, DANGER_HOVER))
 
         def activate(command):
             self._close_overlay_menu()
@@ -950,7 +1018,7 @@ class InterpreterWindow(ctk.CTk):
             field.pack(fill="x", padx=24)
             button(field, "浏览…", self.choose_export_folder, 58).pack(side="right", padx=(5, 0))
             entry = ctk.CTkEntry(field, textvariable=self.export_folder, border_width=1,
-                                 border_color=BORDER, fg_color="white", text_color=INK)
+                                 border_color=BORDER, fg_color=CARD, text_color=INK)
             entry.pack(side="left", fill="x", expand=True)
             label(page, "原文和译文各保存一个 TXT，保留每段时间。", 11, MUTED).pack(anchor="w", padx=24, pady=8)
             button(page, "保存 TXT", self.export, 76, fill=SELECT).pack(anchor="w", padx=24)
@@ -1192,8 +1260,8 @@ class InterpreterWindow(ctk.CTk):
 
     def _make_row_menu(self, anchor, key):
         self._close_row_menu()
-        menu = self.row_menu = ctk.CTkFrame(self, fg_color="#FFFFFF", bg_color=PAPER, border_width=1,
-                                           border_color="#D5DFF0", corner_radius=10)
+        menu = self.row_menu = ctk.CTkFrame(self, fg_color=CARD, bg_color=PAPER, border_width=1,
+                                           border_color=BORDER, corner_radius=10)
         self.menu_anchor, self.menu_key = anchor, key
         self._refresh_row_selection()
         return menu
@@ -1211,8 +1279,8 @@ class InterpreterWindow(ctk.CTk):
         for text, icon, command in actions:
             control = self._sidebar_button(body, text, command, icon)
             if text in ("删除", "确认删除"):
-                control.configure(text_color="#A24460")
-            control.configure(width=158, height=30, hover_color="#EDF2FA", corner_radius=6)
+                control.configure(text_color=DANGER)
+            control.configure(width=158, height=30, hover_color=ROW_HOVER, corner_radius=6)
             control.pack(fill="x", padx=5, pady=(2, 1))
         self._position_row_menu()
 
@@ -1352,10 +1420,10 @@ class InterpreterWindow(ctk.CTk):
     def _project_form(self, anchor, *, sid=None, pid=None, name=""):
         form = self._make_row_menu(anchor, ("project-form", pid or sid))
         label(form, "项目名称", 11, MUTED).pack(anchor="w", padx=10, pady=(8, 2))
-        entry = ctk.CTkEntry(form, width=177, fg_color="white", border_color=BORDER)
+        entry = ctk.CTkEntry(form, width=177, fg_color=CARD, border_color=BORDER)
         entry.insert(0, name)
         entry.pack(fill="x", padx=8, pady=4)
-        feedback = label(form, "", 10, "#A24460")
+        feedback = label(form, "", 10, DANGER)
         feedback.pack(anchor="w", padx=8)
 
         def save():
@@ -1427,11 +1495,16 @@ class InterpreterWindow(ctk.CTk):
         if self.translation_session is not None:
             self.status.set("有会话正在翻译，请稍候")
             return
-        if self._session_in_use(sid):
-            self.status.set("这场会话还在录制或保存，保存完成后即可翻译")
+        if not missing_only and self._session_in_use(sid):
+            self.status.set("录制保存后即可翻译整个会话，录制中也可以补翻")
             return
 
+        through_id = self.history_store.last_segment_id(sid) if missing_only else None
+        awaiting_live = {segment_id for run in self.pending_runs if run.session_id == sid
+                         for segment_id in run.awaiting_translation.values()} if missing_only else ()
         self.translation_session = sid
+        self.translation_blocks_capture = not missing_only
+        self.current_backfill_first = None
         self.translation_progress = "正在准备会话翻译…"
         self.status.set(self.translation_progress)
         self._session_translation_button()
@@ -1453,35 +1526,73 @@ class InterpreterWindow(ctk.CTk):
                         keys[account] = key
                 message, changed = translate_session(
                     self.history_store, sid, configured, keys, missing_only,
-                    lambda progress: self.translation_results.put((progress, None)),
-                    self.translation_cancelled,
+                    lambda progress: self.translation_results.put(("progress", progress)),
+                    self.translation_cancelled, through_id=through_id, awaiting_live=awaiting_live,
+                    on_saved=lambda first, last, target: self.translation_results.put(("saved", first, last, target)),
                 )
                 if not configured and credentials_unreadable and message.startswith("请先"):
                     message = "无法读取 Windows 凭据，请在设置里检查翻译密钥"
             except Exception as exc:
                 message, changed = f"会话翻译失败 · {service_failure(exc)}", False
-            self.translation_results.put((message, changed))
+            self.translation_results.put(("finished", message, changed))
 
         threading.Thread(target=work, name="session-translation", daemon=True).start()
 
     def _poll_session_translation(self):
-        if self.translation_session is None:
+        sid = self.translation_session
+        if sid is None:
             return
-        while not self.translation_results.empty():
-            message, finished = self.translation_results.get_nowait()
-            selected = self.view_id == self.translation_session
+        for _ in range(64):
+            try:
+                event, *data = self.translation_results.get_nowait()
+            except queue.Empty:
+                return
+            selected = self.view_id == sid
+            if event == "saved":
+                self._show_backfilled_segment(sid, *data)
+                continue
+            message = data[0]
             self.translation_progress = message
-            if finished is not None:
-                self.translation_session = None
-                self._session_translation_button()
-                if selected and finished:
-                    position = self.transcript.yview()[0]
-                    self._render_transcript(self.view_id)
-                    self.transcript.yview_moveto(position)
             if selected and not self.closing:
                 self.status.set(message)
-            if finished is not None:
-                break
+            if event == "finished":
+                if self.translation_blocks_capture and data[1]:
+                    self.backfill_locations.pop(sid, None)
+                    if selected:
+                        position, end = self.transcript.yview()
+                        self._render_transcript(sid)
+                        self.transcript.yview_moveto(1. if end >= .975 else position)
+                self.translation_session = None
+                self.translation_blocks_capture = False
+                self._session_translation_button()
+                self._backfill_link_state()
+                return
+
+    def _show_backfilled_segment(self, sid, first, last, target):
+        first_in_job = self.current_backfill_first is None
+        if first_in_job:
+            self.current_backfill_first = last
+            self.backfill_locations[sid] = last
+        if self.view_id != sid:
+            return
+        if last in self.segment_times:
+            started, ended = self.segment_times[last]
+            first_started, _ = self.segment_times.get(first, (started, ended))
+            self._show_segment_translation(last, target, first_started, started, ended)
+        self._backfill_link_state()
+        if first_in_job and (not self.recording or self.session_id != sid):
+            self._show_backfill_result()
+
+    def _backfill_link_state(self):
+        if self.view_id in self.backfill_locations:
+            self.backfill_link.grid(row=0, column=1, sticky="e", padx=(2, 4), pady=(0, 3))
+        else:
+            self.backfill_link.grid_remove()
+
+    def _show_backfill_result(self):
+        segment_id = self.backfill_locations.get(self.view_id)
+        if segment_id in self.segment_times:
+            self.transcript.yview(f"segment_{segment_id} +1line")
 
     def _session_translation_button(self):
         busy = self.view_id is not None and self.view_id == self.translation_session
@@ -1542,6 +1653,7 @@ class InterpreterWindow(ctk.CTk):
             return
         self._close_row_menu()
         self.history_store.delete_session(sid)
+        self.backfill_locations.pop(sid, None)
         if self.session_id == sid:
             self.session_id = None
         if self.view_id == sid:
@@ -1586,8 +1698,8 @@ class InterpreterWindow(ctk.CTk):
         caption(recording, "麦克风")
         device_menu = ctk.CTkOptionMenu(
             recording, variable=self.device, values=list(self.devices) or ["无可用麦克风"],
-            width=110, dynamic_resizing=False, fg_color="white", button_color="#DCE5F6",
-            button_hover_color=SELECT, text_color=INK, dropdown_fg_color=PAPER, dropdown_text_color=INK,
+            width=110, dynamic_resizing=False, fg_color=CARD, button_color=SELECT,
+            button_hover_color=SELECT_HOVER, text_color=INK, dropdown_fg_color=PAPER, dropdown_text_color=INK,
             state="disabled" if self.recording or self.start_request else "normal", font=font(12),
         )
         device_menu.pack(fill="x", padx=3, pady=(0, 4))
@@ -1595,7 +1707,7 @@ class InterpreterWindow(ctk.CTk):
         language_menu = ctk.CTkOptionMenu(
             recording, variable=self.speech_language, values=list(self.speech_languages),
             command=lambda value: self.history_store.set_preference("speech_language", value),
-            fg_color="white", button_color="#DCE5F6", button_hover_color=SELECT, text_color=INK,
+            fg_color=CARD, button_color=SELECT, button_hover_color=SELECT_HOVER, text_color=INK,
             dropdown_fg_color=PAPER, dropdown_text_color=INK,
             state="disabled" if self.recording or self.start_request else "normal", font=font(12))
         language_menu.pack(fill="x", padx=3, pady=(0, 4))
@@ -1603,7 +1715,7 @@ class InterpreterWindow(ctk.CTk):
         recognition_menu = ctk.CTkOptionMenu(
             recording, variable=self.recognition_source, values=list(self.recognition_sources),
             command=lambda value: self.history_store.set_preference("recognition_source", value),
-            fg_color="white", button_color="#DCE5F6", button_hover_color=SELECT, text_color=INK,
+            fg_color=CARD, button_color=SELECT, button_hover_color=SELECT_HOVER, text_color=INK,
             dropdown_fg_color=PAPER, dropdown_text_color=INK,
             state="disabled" if self.recording or self.start_request else "normal", font=font(12))
         recognition_menu.pack(fill="x", padx=3, pady=(0, 4))
@@ -1639,7 +1751,7 @@ class InterpreterWindow(ctk.CTk):
             caption(services, name)
             row = ctk.CTkFrame(services, fg_color="transparent")
             row.pack(fill="x", padx=3, pady=(0, 3))
-            entry = ctk.CTkEntry(row, show="*", border_width=1, border_color=BORDER, fg_color="white", text_color=INK)
+            entry = ctk.CTkEntry(row, show="*", border_width=1, border_color=BORDER, fg_color=CARD, text_color=INK)
             entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
             outcome = label(services, "", 11, MUTED, anchor="w", justify="left", wraplength=260)
             test = button(row, "测试连接", None, 72, fill=SELECT)
@@ -1663,7 +1775,7 @@ class InterpreterWindow(ctk.CTk):
             label(row, text, 12, INK, bold=True).pack(side="left")
             label(row, "", 11, MUTED, textvariable=readout).pack(side="right")
             control = ctk.CTkSlider(appearance, from_=limits[0], to=limits[1], number_of_steps=steps,
-                                    button_color=ACCENT, progress_color="#A6B9DF", button_hover_color=SUB, command=change)
+                                    button_color=ACCENT, progress_color=SCROLL_THUMB, button_hover_color=SUB, command=change)
             control.set(value)
             control.pack(fill="x", padx=3, pady=(4, 7))
             return control
@@ -1679,7 +1791,7 @@ class InterpreterWindow(ctk.CTk):
         key = entry.get().strip()
         outcome.pack(after=entry.master, fill="x", padx=3, pady=(0, 2))
         if not key:
-            outcome.configure(text="请先填写密钥", text_color="#A24460")
+            outcome.configure(text="请先填写密钥", text_color=DANGER)
             return
 
         control.configure(state="disabled")
@@ -1697,7 +1809,7 @@ class InterpreterWindow(ctk.CTk):
             except queue.Empty:
                 self.after(75, update)
                 return
-            outcome.configure(text=message, text_color=ACCENT if success else "#A24460")
+            outcome.configure(text=message, text_color=ACCENT if success else DANGER)
             control.configure(state="normal")
 
         threading.Thread(target=check, name="api-connection-test", daemon=True).start()
@@ -1731,10 +1843,13 @@ class InterpreterWindow(ctk.CTk):
         self._header_state()
         self._render_transcript(sid)
         self.transcript.yview_moveto(1. if sid == self.session_id else 0.)
+        self._backfill_link_state()
         self._refresh_row_selection()
         self._dock_state()
 
     def _render_transcript(self, sid):
+        self.segment_times = {}
+        self.shown_translations = set()
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         for mark in self.transcript.mark_names():
@@ -1785,16 +1900,28 @@ class InterpreterWindow(ctk.CTk):
         if original:
             self._insert_transcript_text("end-1c", original, "original")
         if segment_id is not None:
+            self.segment_times[segment_id] = (started, ended)
             mark = f"segment_{segment_id}"
             box.mark_set(mark, "end-1c")
             box.mark_gravity(mark, "left")
         if original:
             box.insert("end-1c", "\n", "original")
         if translated:
+            if segment_id is not None:
+                self.shown_translations.add(segment_id)
             self._insert_translation("end-1c", translated + "\n", translation_start, started, ended)
         box.configure(state="disabled")
         if scroll and at_bottom:
             box.see("end")
+
+    def _show_segment_translation(self, segment_id, target, first, last, end):
+        if segment_id not in self.segment_times or segment_id in self.shown_translations:
+            return
+        box = self.transcript
+        box.configure(state="normal")
+        self._insert_translation(f"segment_{segment_id}", target, first, last, end, leading_break=True)
+        box.configure(state="disabled")
+        self.shown_translations.add(segment_id)
 
     def _insert_translation(self, index, text, first, last, end, *, leading_break=False):
         box = self.transcript
@@ -1873,8 +2000,8 @@ class InterpreterWindow(ctk.CTk):
         self._start_capture(self.view_id)
 
     def _start_capture(self, sid, *, previous_options=None, switch_error=None):
-        if sid is not None and self.translation_session == sid:
-            self.status.set("会话正在翻译，请等翻译完成后继续录制")
+        if self.translation_blocks_capture and sid == self.translation_session:
+            self.status.set("正在翻译整场会话，完成后可继续录制")
             return
         device = self.devices.get(self.device.get())
         if self.capture_source != "system" and device is None:
@@ -2058,8 +2185,10 @@ class InterpreterWindow(ctk.CTk):
     def _receive(self, run, e):
         sid = run.session_id
         if e[0] == "final_pair":
-            _, start, end, src, dst, _ = e
+            _, start, end, src, dst, _, live = e
             segment_id = self.history_store.append(sid, start, end, src, dst)
+            if live:
+                run.awaiting_translation[start] = segment_id
             if sid == self.session_id:
                 self._show_overlay_translation(dst, src, transcript_only=not run.translation_enabled,
                                                preserve_other=not dst)
@@ -2072,19 +2201,18 @@ class InterpreterWindow(ctk.CTk):
                     self.status.set("正在收音 · 已恢复翻译")
             _, last_start, _, target, first_start, last_end = e
             segment_id = self.history_store.set_segment_translation(sid, last_start, target, first_start)
+            self._release_live_translation(run, first_start, last_start)
             if segment_id is None:
                 return
             if sid == self.session_id:
                 self._show_overlay_translation(target, preserve_other=True)
-            if self.view_id == sid and f"segment_{segment_id}" in self.transcript.mark_names():
-                box = self.transcript
-                at_bottom = box.yview()[1] >= .975
-                box.configure(state="normal")
-                self._insert_translation(f"segment_{segment_id}", target, first_start, last_start, last_end,
-                                         leading_break=True)
-                box.configure(state="disabled")
+            if self.view_id == sid:
+                at_bottom = self.transcript.yview()[1] >= .975
+                self._show_segment_translation(segment_id, target, first_start, last_start, last_end)
                 if at_bottom:
-                    box.see("end")
+                    self.transcript.see("end")
+        elif e[0] == "translation_skipped":
+            self._release_live_translation(run, e[1], e[2])
         elif e[0] == "translation_issue":
             run.translation_issue = e[1]
             if self.current_run is run:
@@ -2108,7 +2236,14 @@ class InterpreterWindow(ctk.CTk):
                 self._select(sid)
                 self.status.set(run.failure or run.translation_issue or ("已暂停收音 · 剩余文字在后台保存" if self.pending_runs else "已暂停 · 已保存"))
 
+    @staticmethod
+    def _release_live_translation(run, first_start, last_start):
+        for start in tuple(run.awaiting_translation):
+            if first_start <= start <= last_start:
+                del run.awaiting_translation[start]
+
     def poll(self):
+        self._refresh_system_theme()
         for run in list(self.pending_runs):
             for _ in range(64):
                 try:

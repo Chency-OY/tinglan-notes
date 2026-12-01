@@ -60,9 +60,16 @@ def soften_window_frame(hwnd):
 
 
 class WindowsTitleStrip(tk.Canvas):
-    BACKGROUND = "#F1F4FA"
-    INK = "#44516A"
-    HOVER = "#E3EBF8"
+    BACKGROUND = ("#F1F4FA", "#212936")
+    INK = ("#44516A", "#CFD9EC")
+    HOVER = ("#E3EBF8", "#35445D")
+    SEPARATOR = ("#E3E9F3", "#354154")
+    MARK = ("#DCE8FC", "#344763")
+    MARK_INK = ("#5073B3", "#ACCAFA")
+    TITLE_INK = ("#293955", "#E4EAF5")
+    CLOSE_HOVER = ("#F4DBE0", "#4D2E3D")
+    CLOSE_INK = ("#893A4B", "#F4B4C6")
+    GRIP = ("#8396BB", "#8A9BB9")
     RESIZE_EDGES = (
         ("n", "size_ns"), ("s", "size_ns"), ("w", "size_we"), ("e", "size_we"),
         ("nw", "size_nw_se"), ("ne", "size_ne_sw"), ("sw", "size_ne_sw"), ("se", "size_nw_se"),
@@ -88,7 +95,10 @@ class WindowsTitleStrip(tk.Canvas):
         self.resize_handles = {}
         self.edge_drag = None
         self.edges_visible = False
-        super().__init__(window, height=self.bar_height, background=self.BACKGROUND, highlightthickness=0, borderwidth=0)
+        self.sidebar_visible = False
+        self.dark = False
+        super().__init__(window, height=self.bar_height, background=self.BACKGROUND[self.dark],
+                         highlightthickness=0, borderwidth=0)
         self.caption_font = tkfont.Font(root=window, family="Microsoft YaHei UI",
                                         size=-round(15 * scale), weight="bold")
         self.hovered = None
@@ -176,7 +186,7 @@ class WindowsTitleStrip(tk.Canvas):
         self.surface_color = surface_color
         self.sidebar_color = sidebar_color
         for edge, cursor in self.RESIZE_EDGES:
-            color = self.BACKGROUND if "n" in edge else surface_color
+            color = self._resize_background(edge)
             handle = tk.Canvas(self.master, bg=color, bd=0, highlightthickness=0, cursor=cursor, takefocus=False)
             handle.bind("<ButtonPress-1>", lambda event, side=edge: self._start_resize(event, side))
             handle.bind("<B1-Motion>", self._resize_window)
@@ -186,11 +196,28 @@ class WindowsTitleStrip(tk.Canvas):
         self.master.bind("<Configure>", self._sync_resize_handles, add="+")
         self._sync_resize_handles()
 
+    def _resize_background(self, edge):
+        if "n" in edge:
+            return self.BACKGROUND[self.dark]
+        if self.sidebar_visible and edge in ("w", "sw"):
+            return self.sidebar_color
+        return self.surface_color
+
     def set_sidebar_visible(self, visible):
+        self.sidebar_visible = visible
         if self.resize_handles:
-            color = self.sidebar_color if visible else self.surface_color
             for edge in ("w", "sw"):
-                self.resize_handles[edge].configure(bg=color)
+                self.resize_handles[edge].configure(bg=self._resize_background(edge))
+
+    def update_appearance(self, dark, surface_color, sidebar_color):
+        self.dark = dark
+        self.surface_color, self.sidebar_color = surface_color, sidebar_color
+        self.configure(background=self.BACKGROUND[self.dark])
+        for edge, handle in self.resize_handles.items():
+            handle.configure(bg=self._resize_background(edge))
+        if self.resize_handles:
+            self.resize_handles["se"].itemconfigure("grip", fill=self.GRIP[self.dark])
+        self._draw()
 
     def _sync_resize_handles(self, event=None):
         if (event is not None and event.widget is not self.master) or not self.hwnd:
@@ -224,7 +251,8 @@ class WindowsTitleStrip(tk.Canvas):
         end = event.width - max(3, round(3 * self.scale))
         for size in (3, 6):
             reach = round(size * self.scale)
-            grip.create_line(end - reach, end, end, end - reach, fill="#8396BB", width=max(1, round(self.scale)))
+            grip.create_line(end - reach, end, end, end - reach, fill=self.GRIP[self.dark],
+                             width=max(1, round(self.scale)), tags="grip")
 
     def _start_resize(self, event, edge):
         if not self.hwnd or self.user32.IsZoomed(self.hwnd):
@@ -334,16 +362,16 @@ class WindowsTitleStrip(tk.Canvas):
         scale = self.scale
         width, height = self.winfo_width(), self.winfo_height()
         middle = height / 2
-        self.create_line(0, height - 1, width, height - 1, fill="#E3E9F3")
+        self.create_line(0, height - 1, width, height - 1, fill=self.SEPARATOR[self.dark])
         self.create_oval(14 * scale, middle - 10 * scale, 34 * scale, middle + 10 * scale,
-                         fill="#DCE8FC", outline="")
+                         fill=self.MARK[self.dark], outline="")
         for i, line_height in enumerate((5, 10, 7)):
             x = (20 + i * 4) * scale
             self.create_line(x, middle - line_height * scale / 2, x, middle + line_height * scale / 2,
-                             fill="#5073B3", width=max(1, round(1.5 * scale)), capstyle="round")
+                             fill=self.MARK_INK[self.dark], width=max(1, round(1.5 * scale)), capstyle="round")
         x = 43 * scale
         for character in self.master.title():
-            self.create_text(x, middle, text=character, font=self.caption_font, fill="#293955", anchor="w")
+            self.create_text(x, middle, text=character, font=self.caption_font, fill=self.TITLE_INK[self.dark], anchor="w")
             x += self.caption_font.measure(character) + max(1, round(self.scale))
 
         maximized = bool(self.hwnd and self.user32.IsZoomed(self.hwnd))
@@ -351,10 +379,10 @@ class WindowsTitleStrip(tk.Canvas):
         for index in range(3):
             edge = width - index * self.control_width
             x = edge - self.control_width / 2
-            color = self.INK
+            color = self.INK[self.dark]
             if self.hovered == index:
-                background = "#F4DBE0" if index == 0 else self.HOVER
-                color = "#893A4B" if index == 0 else self.INK
+                background = (self.CLOSE_HOVER if index == 0 else self.HOVER)[self.dark]
+                color = (self.CLOSE_INK if index == 0 else self.INK)[self.dark]
                 self.create_rectangle(edge - self.control_width + 3 * scale, 4 * scale,
                                       edge - 3 * scale, height - 4 * scale, fill=background, outline="")
             radius = 4.25 * scale
@@ -367,7 +395,7 @@ class WindowsTitleStrip(tk.Canvas):
                 self.create_rectangle(x - radius + 2 * scale, middle - radius - 2 * scale,
                                       x + radius + 2 * scale, middle + radius - 2 * scale, outline=color, width=stroke)
                 self.create_rectangle(x - radius, middle - radius, x + radius,
-                                      middle + radius, fill=self.HOVER if self.hovered == index else self.BACKGROUND,
+                                      middle + radius, fill=(self.HOVER if self.hovered == index else self.BACKGROUND)[self.dark],
                                       outline=color, width=stroke)
             else:
                 self.create_rectangle(x - radius, middle - radius, x + radius, middle + radius, outline=color, width=stroke)

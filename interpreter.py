@@ -118,12 +118,17 @@ class HistoryStore:
             """, (target, first_started, session_id, started)).fetchone()
             return row[0] if row else None
 
-    def translation_segments(self, session_id):
+    def last_segment_id(self, session_id):
+        with self.connect() as db:
+            return db.execute("SELECT COALESCE(MAX(id),0) FROM segments WHERE session_id=?",
+                              (session_id,)).fetchone()[0]
+
+    def translation_segments(self, session_id, *, through_id=None):
         with self.connect() as db:
             return db.execute("""
                 SELECT id,started,ended,source,target,COALESCE(translation_start_id,id)
-                FROM segments WHERE session_id=? ORDER BY id
-            """, (session_id,)).fetchall()
+                FROM segments WHERE session_id=? AND id<=COALESCE(?,id) ORDER BY id
+            """, (session_id, through_id)).fetchall()
 
     def save_session_translations(self, session_id, translations, *, replace=False):
         with self.connect() as db:

@@ -1,12 +1,15 @@
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
 
+from ctk_app import InterpreterWindow
 from interpreter import HistoryStore
 from routes import SESSION_TRANSLATION_CHARS, translate_paragraph, translate_session
 
@@ -16,7 +19,7 @@ class SessionTranslationTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "history.sqlite3"
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
                 CREATE TABLE segments (
                     id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL,
@@ -103,3 +106,85 @@ class SessionTranslationTests(unittest.TestCase):
         self.assertEqual([entry.args[1] for entry in request.call_args_list], ["DeepSeek", "Kimi 订阅", "DeepSeek"])
         pause.assert_called_once()
         reply.assert_not_called()
+
+
+class BackfillRecordingTests(unittest.TestCase):
+    def test_saved_backfill_appears_before_the_job_finishes_while_recording(self):
+        second_started = threading.Event()
+        release = threading.Event()
+        requested = []
+
+        def provider(client, name, key, source, previous):
+            requested.append(source)
+            if len(requested) == 1:
+                return "先显示的补译"
+            second_started.set()
+            if not release.wait(20):
+                raise AssertionError("test did not release the second request")
+            return "后显示的补译"
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("ctk_app.sd.query_devices", return_value=[{"name": "Fixture", "max_input_channels": 1}]),
+            patch("ctk_app.sd.RawInputStream", return_value=Mock()),
+            patch("ctk_app.keyring.get_password", return_value="fixture"),
+            patch("routes.online_client"),
+            patch("routes.translate_text", side_effect=provider),
+        ):
+            store = HistoryStore(Path(directory) / "fixture.sqlite3")
+            store.set_preference("overlay", "0")
+            store.set_preference("capture_source", "mic")
+            store.set_preference("translate_recording", "1")
+            sid = store.begin("fixture")
+            store.append(sid, 100, 105, "First paragraph", "")
+            store.append(sid, 170, 175, "Second paragraph", "")
+            store.end(sid)
+            app = InterpreterWindow(store)
+
+            def wait_for(condition):
+                deadline = time.monotonic() + 10
+                while not condition() and time.monotonic() < deadline:
+                    app.update()
+                    time.sleep(.01)
+                self.assertTrue(condition())
+
+            try:
+                app.select_session(sid)
+                app.toggle()
+                wait_for(lambda: app.recording)
+                run = app.current_run
+                started = run.capture_started
+                app._receive(run, ("final_pair", started, started + 1, "Pending live", "", sid, True))
+                app.session_translate_btn.invoke()
+                menu_items = app.row_menu.winfo_children()
+                next(item for item in menu_items if item.cget("text") == "补翻未翻译").invoke()
+                wait_for(second_started.is_set)
+                wait_for(lambda: "先显示的补译" in app.transcript.get("1.0", "end"))
+                self.assertEqual(app.translation_session, sid)
+                self.assertTrue(app.recording)
+                self.assertEqual(app.backfill_link.winfo_manager(), "grid")
+                app.backfill_link.invoke()
+                app._receive(run, ("final_pair", started + 2, started + 3, "New original", "", sid, True))
+                self.assertIn("New original", app.transcript.get("1.0", "end"))
+
+                app.toggle()
+                wait_for(lambda: not app.pending_runs)
+                app.toggle()
+                wait_for(lambda: app.recording)
+                self.assertEqual(app.current_run.session_id, sid)
+                self.assertEqual(app.translation_session, sid)
+
+                release.set()
+                wait_for(lambda: app.translation_session is None)
+                self.assertTrue(app.recording)
+                self.assertIn("后显示的补译", app.transcript.get("1.0", "end"))
+                self.assertEqual(requested, ["First paragraph", "Second paragraph"])
+                self.assertEqual([row[3] for row in store.segments(sid)], ["先显示的补译", "后显示的补译", "", ""])
+            finally:
+                release.set()
+                if app.recording or app.start_request is not None:
+                    app.toggle()
+                wait_for(lambda: not app.pending_runs and app.start_request is None)
+                for callback in app.tk.splitlist(app.tk.call("after", "info")):
+                    app.after_cancel(callback)
+                app.destroy()

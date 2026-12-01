@@ -227,8 +227,8 @@ SESSION_TRANSLATION_CHARS = 1500
 SESSION_TRANSLATION_SECONDS = 60
 
 
-def session_translation_batches(segments, missing_only):
-    covered = set()
+def session_translation_batches(segments, missing_only, exclude=()):
+    covered = set(exclude)
     if missing_only:
         covered_from = float("inf")
         for sid, _, _, _, target, first_id in reversed(segments):
@@ -268,8 +268,10 @@ def session_translation_parts(source):
         yield source
 
 
-def translate_session(store, session_id, candidates, keys, missing_only, notify, cancelled):
-    batches = list(session_translation_batches(store.translation_segments(session_id), missing_only))
+def translate_session(store, session_id, candidates, keys, missing_only, notify, cancelled, *,
+                      through_id=None, awaiting_live=(), on_saved=None):
+    rows = store.translation_segments(session_id, through_id=through_id)
+    batches = list(session_translation_batches(rows, missing_only, awaiting_live))
     if not batches:
         return ("没有需要补翻的原文" if missing_only else "这个会话还没有原文"), False
     if not candidates:
@@ -299,6 +301,8 @@ def translate_session(store, session_id, candidates, keys, missing_only, notify,
             translation = (first, last, "\n".join(targets))
             if missing_only:
                 store.save_session_translations(session_id, [translation])
+                if on_saved is not None:
+                    on_saved(*translation)
             translations.append(translation)
     if not missing_only:
         if cancelled.is_set():
@@ -323,6 +327,8 @@ def translate_batches(app, client, jobs):
         if target:
             app.events.put(("translation", last_start, source, target, pending[0][0], pending[-1][1]))
             previous = (source, target)
+        else:
+            app.events.put(("translation_skipped", pending[0][0], last_start))
         pending.clear()
 
     while True:
@@ -424,7 +430,7 @@ def priority_loop(app):
                 app.events.put(("status", "正在识别本段原文…"))
                 source = recognize_segment(client, pcm, {"deepseek_key": app.asr_key}, app.events.put, app.language)
                 if source:
-                    app.events.put(("final_pair", start, end, source, "", sid))
+                    app.events.put(("final_pair", start, end, source, "", sid, translator is not None))
                     if translator is not None:
                         translations.put((start, end, source))
         finally:

@@ -116,7 +116,7 @@ class SpeechBatchTests(unittest.TestCase):
         recognition.assert_called_once()
         translation.assert_not_called()
         events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
-        self.assertIn(("final_pair", 100., 101., "中文讲座笔记", "", 7), events)
+        self.assertIn(("final_pair", 100., 101., "中文讲座笔记", "", 7, False), events)
 
     def test_missing_http_client_file_does_not_stop_local_transcription(self):
         app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
@@ -126,7 +126,7 @@ class SpeechBatchTests(unittest.TestCase):
         local.assert_called_once()
         self.assertFalse(app.translation_enabled)
         events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
-        self.assertIn(("final_pair", 100., 101., "仍能记下原文", "", 7), events)
+        self.assertIn(("final_pair", 100., 101., "仍能记下原文", "", 7, False), events)
 
     def test_windows_uses_native_https_when_frozen_tls_cannot_start(self):
         import sys
@@ -157,7 +157,7 @@ class SpeechBatchTests(unittest.TestCase):
         recognition.assert_called_once()
         translation.assert_not_called()
         events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
-        self.assertIn(("final_pair", 100., 101., "在线转写原文", "", 7), events)
+        self.assertIn(("final_pair", 100., 101., "在线转写原文", "", 7, False), events)
 
     def test_empty_exact_minute_and_digital_silence(self):
         self.assertEqual(list(speech_batches(buffered_app(b""))), [])
