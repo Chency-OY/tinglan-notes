@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -195,15 +196,115 @@ def recognize_segment(client, pcm, keys, notify, language):
     return "\n".join(line for line in source.splitlines() if not NON_SPEECH.fullmatch(line.strip()))
 
 
+def transient_translation_failure(exc):
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code in (408, 429) or 500 <= code < 600
+    return False
+
+
 def translate_paragraph(client, routes, keys, source, previous, notify):
-    failures = []
-    for name in routes:
-        try:
-            return translate_text(client, name, keys[KEYS[name][0]], source, previous)
-        except Exception as exc:
-            failures.append(f"{name} {service_failure(exc)}")
-    notify(("translation_issue", "本段翻译失败 · 已保留原文 · " + "，".join(failures)))
+    failures = {}
+    retry = []
+    for attempt in range(2):
+        candidates, retry = (routes if attempt == 0 else retry), []
+        for name in candidates:
+            try:
+                return translate_text(client, name, keys[KEYS[name][0]], source, previous)
+            except Exception as exc:
+                failures[name] = f"{name} {service_failure(exc)}"
+                if transient_translation_failure(exc):
+                    retry.append(name)
+        if attempt == 0 and retry:
+            time.sleep(1)
+    notify(("translation_issue", "本段翻译失败 · 已保留原文，可在会话中补翻 · " + "，".join(failures.values())))
     return ""
+
+
+SESSION_TRANSLATION_CHARS = 1500
+SESSION_TRANSLATION_SECONDS = 60
+
+
+def session_translation_batches(segments, missing_only):
+    covered = set()
+    if missing_only:
+        covered_from = float("inf")
+        for sid, _, _, _, target, first_id in reversed(segments):
+            if target.strip():
+                covered_from = min(covered_from, first_id)
+            if sid >= covered_from:
+                covered.add(sid)
+
+    batch = []
+    chars = 0
+    for sid, start, end, source, _, _ in segments:
+        source = source.strip()
+        if not source and sid not in covered:
+            continue
+        if batch and (sid in covered or chars + 1 + len(source) > SESSION_TRANSLATION_CHARS
+                      or end - batch[0][1] > SESSION_TRANSLATION_SECONDS):
+            yield batch[0][0], batch[-1][0], "\n".join(row[2] for row in batch)
+            batch = []
+            chars = 0
+        if sid not in covered:
+            chars += len(source) + bool(batch)
+            batch.append((sid, start, source))
+    if batch:
+        yield batch[0][0], batch[-1][0], "\n".join(row[2] for row in batch)
+
+
+def session_translation_parts(source):
+    while len(source) > SESSION_TRANSLATION_CHARS:
+        head = source[:SESSION_TRANSLATION_CHARS]
+        split = max((head.rfind(mark) + 1 for mark in ("。", "！", "？", ". ", "\n", " ")))
+        if split < SESSION_TRANSLATION_CHARS // 2:
+            split = SESSION_TRANSLATION_CHARS
+        part, source = source[:split].strip(), source[split:].lstrip()
+        if part:
+            yield part
+    if source:
+        yield source
+
+
+def translate_session(store, session_id, candidates, keys, missing_only, notify, cancelled):
+    batches = list(session_translation_batches(store.translation_segments(session_id), missing_only))
+    if not batches:
+        return ("没有需要补翻的原文" if missing_only else "这个会话还没有原文"), False
+    if not candidates:
+        return "请先在设置里配置 DeepSeek 或 Kimi 翻译密钥", False
+    translations = []
+    previous = None
+    total = len(batches)
+    issues = []
+
+    def report_issue(event):
+        issues.append(event[1].rsplit(" · ", 1)[-1])
+
+    with online_client() as client:
+        for index, (first, last, source) in enumerate(batches, 1):
+            targets = []
+            for part in session_translation_parts(source):
+                if cancelled.is_set():
+                    return "", bool(translations) and missing_only
+                notify(f"正在{'补翻' if missing_only else '翻译'} · {index}/{total} 段")
+                target = translate_paragraph(client, candidates, keys, part, previous, report_issue)
+                if not target:
+                    progress = (f"已保存 {index - 1}/{total} 段" if missing_only else "已保留原有译文")
+                    reason = f" · {issues[-1]}" if issues else ""
+                    return f"会话翻译中断 · {progress}{reason}", bool(translations) and missing_only
+                targets.append(target)
+                previous = (part, target)
+            translation = (first, last, "\n".join(targets))
+            if missing_only:
+                store.save_session_translations(session_id, [translation])
+            translations.append(translation)
+    if not missing_only:
+        if cancelled.is_set():
+            return "", False
+        store.save_session_translations(session_id, translations, replace=True)
+    return f"{'补翻完成' if missing_only else '整场翻译完成'} · 已保存 {total} 段译文", True
 
 
 def translate_batches(app, client, jobs):
@@ -220,7 +321,7 @@ def translate_batches(app, client, jobs):
         last_start = pending[-1][0]
         target = translate_paragraph(client, app.active_routes, app.route_keys, source, previous, app.events.put)
         if target:
-            app.events.put(("translation", last_start, source, target))
+            app.events.put(("translation", last_start, source, target, pending[0][0], pending[-1][1]))
             previous = (source, target)
         pending.clear()
 

@@ -61,6 +61,9 @@ class HistoryStore:
                     name TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
             """)
+            segment_columns = {row[1] for row in db.execute("PRAGMA table_info(segments)")}
+            if "translation_start_id" not in segment_columns:
+                db.execute("ALTER TABLE segments ADD COLUMN translation_start_id INTEGER")
             project_columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
             if "archived" not in project_columns:
                 db.execute("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
@@ -101,14 +104,35 @@ class HistoryStore:
             cursor = db.execute("INSERT INTO segments(session_id,started,ended,source,target) VALUES (?,?,?,?,?)", (session_id, started, ended, source, target))
             return cursor.lastrowid
 
-    def set_segment_translation(self, session_id, started, target):
+    def set_segment_translation(self, session_id, started, target, first_started=None):
         with self.connect() as db:
             row = db.execute("""
-                UPDATE segments SET target=? WHERE id=(
+                UPDATE segments SET target=?, translation_start_id=COALESCE((
+                    SELECT first.id FROM segments AS first
+                    WHERE first.session_id=segments.session_id
+                        AND first.started=? AND first.id<=segments.id
+                    ORDER BY first.id DESC LIMIT 1
+                ), id) WHERE id=(
                     SELECT id FROM segments WHERE session_id=? AND started=? ORDER BY id DESC LIMIT 1
                 ) RETURNING id
-            """, (target, session_id, started)).fetchone()
+            """, (target, first_started, session_id, started)).fetchone()
             return row[0] if row else None
+
+    def translation_segments(self, session_id):
+        with self.connect() as db:
+            return db.execute("""
+                SELECT id,started,ended,source,target,COALESCE(translation_start_id,id)
+                FROM segments WHERE session_id=? ORDER BY id
+            """, (session_id,)).fetchall()
+
+    def save_session_translations(self, session_id, translations, *, replace=False):
+        with self.connect() as db:
+            if replace:
+                db.execute("UPDATE segments SET target='', translation_start_id=NULL WHERE session_id=?",
+                           (session_id,))
+            db.executemany("""
+                UPDATE segments SET translation_start_id=?, target=? WHERE session_id=? AND id=?
+            """, ((first, target, session_id, last) for first, last, target in translations))
 
     def sessions(self):
         with self.connect() as db:

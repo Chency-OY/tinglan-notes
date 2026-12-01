@@ -105,6 +105,7 @@ class SpeechBatchTests(unittest.TestCase):
                                                 if not app.events.empty() else None, None)
                         if event[0] == "translation"]
         self.assertEqual([event[1] for event in translations], [116., 124.])
+        self.assertEqual([event[4:] for event in translations], [(100., 124.), (124., 126.)])
 
     def test_transcription_only_saves_source_without_translation(self):
         app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
@@ -173,12 +174,14 @@ class SpeechBatchTests(unittest.TestCase):
             return httpx.Response(503)
 
         with httpx.Client(transport=httpx.MockTransport(reply)) as client, \
-             patch("routes.local_transcript", return_value="保留下来的原文") as local:
+             patch("routes.local_transcript", return_value="保留下来的原文") as local, \
+             patch("routes.time.sleep") as pause:
             source = recognize_segment(client, b"\0" * 640, {"deepseek_key": "test"}, notifications.append, "zh")
             target = translate_paragraph(client, ["DeepSeek"], {"deepseek_key": "test"}, source, None,
                                          notifications.append)
         local.assert_called_once_with(b"\0" * 640, "zh")
-        self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions"])
+        self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions", "/chat/completions"])
+        pause.assert_called_once()
         self.assertEqual((source, target), ("保留下来的原文", ""))
         self.assertIn("已保留原文", notifications[-1][1])
 

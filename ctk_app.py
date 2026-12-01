@@ -19,7 +19,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from interpreter import (APP_TITLE, FRAME_SAMPLES, SAMPLE_RATE, SERVICE, HistoryStore,
                          Interpreter as AudioBackend, clock_text, safe_filename)
-from routes import KEYS, check_service_connection, priority_loop, priority_order
+from routes import (KEYS, check_service_connection, priority_loop, priority_order,
+                    service_failure, translate_session)
 from window_chrome import WindowsTitleStrip, main_frame_handle, show_main_on_taskbar
 
 PAPER = "#FAFBFE"
@@ -371,6 +372,10 @@ class InterpreterWindow(ctk.CTk):
         self.expanded_archived_projects = set()
         self.export_results = queue.Queue()
         self.exporting_project = False
+        self.translation_session = None
+        self.translation_results = queue.SimpleQueue()
+        self.translation_cancelled = threading.Event()
+        self.translation_progress = ""
         self.desktop_folder = desktop_folder()
         self.export_folder = ctk.StringVar(value=str(self.desktop_folder))
         old_zoom = self._bounded_preference("subtitle_zoom", 100, 70, 180)
@@ -454,6 +459,8 @@ class InterpreterWindow(ctk.CTk):
         self.settings_btn.pack(side="right")
         self.export_btn = button(bar, "导出", self.toggle_export, 36)
         self.export_btn.pack(side="right", padx=(3, 4))
+        self.session_translate_btn = button(bar, "翻译 ▾", self._session_translation_menu, 50)
+        self.session_translate_btn.pack(side="right", padx=(3, 0))
         sizes = ctk.CTkFrame(bar, fg_color="#EDF2FB", corner_radius=8)
         sizes.pack(side="right", padx=(6, 0))
         self.size_down = button(sizes, "−", lambda: self.set_subtitle_size(self.subtitle_size - 1), 23)
@@ -500,6 +507,7 @@ class InterpreterWindow(ctk.CTk):
         box = self.transcript
         for tag, size, color, before, after in (
             ("stamp", max(8, self.subtitle_size - 2), MUTED, 10, 3),
+            ("translation_stamp", max(8, self.subtitle_size - 2), MUTED, 3, 1),
             ("original", self.subtitle_size, SUB, 0, 4),
             ("translation", self.subtitle_size, INK, 0, 12),
         ):
@@ -1405,6 +1413,81 @@ class InterpreterWindow(ctk.CTk):
             self.export_results.put(result)
         threading.Thread(target=write_zip, name="project-export").start()
 
+    def _session_translation_menu(self):
+        self._show_row_menu(self.session_translate_btn, ("translation", self.view_id), [
+            ("补翻未翻译", "\ue710", lambda: self._start_session_translation(missing_only=True)),
+            ("翻译整个会话", "\ue72b", lambda: self._start_session_translation(missing_only=False)),
+        ])
+
+    def _start_session_translation(self, *, missing_only):
+        self._close_row_menu()
+        sid = self.view_id
+        if sid is None or self.closing:
+            return
+        if self.translation_session is not None:
+            self.status.set("有会话正在翻译，请稍候")
+            return
+        if self._session_in_use(sid):
+            self.status.set("这场会话还在录制或保存，保存完成后即可翻译")
+            return
+
+        self.translation_session = sid
+        self.translation_progress = "正在准备会话翻译…"
+        self.status.set(self.translation_progress)
+        self._session_translation_button()
+        candidates = tuple(self.priority)
+
+        def work():
+            configured, keys = [], {}
+            credentials_unreadable = False
+            try:
+                for provider in candidates:
+                    account = KEYS[provider][0]
+                    try:
+                        key = keyring.get_password(SERVICE, account)
+                    except Exception:
+                        credentials_unreadable = True
+                        continue
+                    if key:
+                        configured.append(provider)
+                        keys[account] = key
+                message, changed = translate_session(
+                    self.history_store, sid, configured, keys, missing_only,
+                    lambda progress: self.translation_results.put((progress, None)),
+                    self.translation_cancelled,
+                )
+                if not configured and credentials_unreadable and message.startswith("请先"):
+                    message = "无法读取 Windows 凭据，请在设置里检查翻译密钥"
+            except Exception as exc:
+                message, changed = f"会话翻译失败 · {service_failure(exc)}", False
+            self.translation_results.put((message, changed))
+
+        threading.Thread(target=work, name="session-translation", daemon=True).start()
+
+    def _poll_session_translation(self):
+        if self.translation_session is None:
+            return
+        while not self.translation_results.empty():
+            message, finished = self.translation_results.get_nowait()
+            selected = self.view_id == self.translation_session
+            self.translation_progress = message
+            if finished is not None:
+                self.translation_session = None
+                self._session_translation_button()
+                if selected and finished:
+                    position = self.transcript.yview()[0]
+                    self._render_transcript(self.view_id)
+                    self.transcript.yview_moveto(position)
+            if selected and not self.closing:
+                self.status.set(message)
+            if finished is not None:
+                break
+
+    def _session_translation_button(self):
+        busy = self.view_id is not None and self.view_id == self.translation_session
+        self.session_translate_btn.configure(text="翻译中" if busy else "翻译 ▾",
+                                             state="disabled" if busy or self.view_id is None else "normal")
+
     def _export_session(self, sid):
         self.select_session(sid)
         self.toggle_export()
@@ -1443,6 +1526,9 @@ class InterpreterWindow(ctk.CTk):
             self.start_request is not None and self.start_request.sid == sid)
 
     def confirm_delete(self, row, sid):
+        if self.translation_session == sid:
+            self.status.set("请等这场会话翻译完成后再删除")
+            return
         if self._session_in_use(sid):
             self.status.set("请等这段录制结束并保存后再删除")
             return
@@ -1452,7 +1538,7 @@ class InterpreterWindow(ctk.CTk):
         ])
 
     def delete_session(self, sid):
-        if self._session_in_use(sid):
+        if self.translation_session == sid or self._session_in_use(sid):
             return
         self._close_row_menu()
         self.history_store.delete_session(sid)
@@ -1643,16 +1729,24 @@ class InterpreterWindow(ctk.CTk):
         self.cancel_title()
         self.view_id = sid
         self._header_state()
+        self._render_transcript(sid)
+        self.transcript.yview_moveto(1. if sid == self.session_id else 0.)
+        self._refresh_row_selection()
+        self._dock_state()
+
+    def _render_transcript(self, sid):
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         for mark in self.transcript.mark_names():
             if mark.startswith("segment_"):
                 self.transcript.mark_unset(mark)
         self.transcript.configure(state="disabled")
-        segments = self.history_store.segments(sid, include_ids=True) if sid else []
+        segments = self.history_store.translation_segments(sid) if sid else []
+        starts = {row[0]: row[1] for row in segments}
         self.has_text = False
-        for segment_id, *row in segments:
-            self._write_segment(*row, scroll=False, segment_id=segment_id)
+        for segment_id, started, ended, original, translated, first_id in segments:
+            self._write_segment(started, ended, original, translated, scroll=False, segment_id=segment_id,
+                                translation_start=starts.get(first_id))
         if not self.has_text:
             self.scroll.pack_forget()
             self.transcript.pack_forget()
@@ -1660,9 +1754,6 @@ class InterpreterWindow(ctk.CTk):
             self.empty_hint.configure(text="识别到的文字会逐段显示" if self.recording and sid == self.session_id else
                                       "原文与译文将在这里逐段显示" if sid is None else "这段会话还没有已保存的内容")
             self.empty.place(relx=.5, rely=.48, anchor="center")
-        self.transcript.yview_moveto(1. if sid == self.session_id else 0.)
-        self._refresh_row_selection()
-        self._dock_state()
 
     def _header_state(self):
         info = self.history_store.session(self.view_id) if self.view_id else None
@@ -1675,8 +1766,10 @@ class InterpreterWindow(ctk.CTk):
         else:
             self.meta.configure(text="新会话")
         self.export_btn.configure(state="normal" if info else "disabled")
+        self._session_translation_button()
 
-    def _write_segment(self, started, ended, original, translated, *, scroll=True, segment_id=None):
+    def _write_segment(self, started, ended, original, translated, *, scroll=True, segment_id=None,
+                       translation_start=None):
         box = self.transcript
         at_bottom = box.yview()[1] >= .975
         if not self.has_text:
@@ -1698,10 +1791,21 @@ class InterpreterWindow(ctk.CTk):
         if original:
             box.insert("end-1c", "\n", "original")
         if translated:
-            self._insert_transcript_text("end-1c", translated + "\n", "translation")
+            self._insert_translation("end-1c", translated + "\n", translation_start, started, ended)
         box.configure(state="disabled")
         if scroll and at_bottom:
             box.see("end")
+
+    def _insert_translation(self, index, text, first, last, end, *, leading_break=False):
+        box = self.transcript
+        index = box.index(index)
+        self._insert_transcript_text(index, text, "translation")
+        if first is not None and first != last:
+            begin_time = datetime.fromtimestamp(first).strftime("%H:%M:%S")
+            end_time = datetime.fromtimestamp(end).strftime("%H:%M:%S")
+            box.insert(index, f"译文 · {begin_time} – {end_time}\n", "translation_stamp")
+        if leading_break:
+            box.insert(index, "\n", "translation")
 
     def _insert_transcript_text(self, index, text, tag):
         box = self.transcript
@@ -1715,7 +1819,7 @@ class InterpreterWindow(ctk.CTk):
         self.close_settings()
         self.close_export()
         self._close_row_menu()
-        self.status.set("")
+        self.status.set(self.translation_progress if sid is not None and sid == self.translation_session else "")
         self._select(sid)
 
     def new_session(self, project_id=None):
@@ -1769,6 +1873,9 @@ class InterpreterWindow(ctk.CTk):
         self._start_capture(self.view_id)
 
     def _start_capture(self, sid, *, previous_options=None, switch_error=None):
+        if sid is not None and self.translation_session == sid:
+            self.status.set("会话正在翻译，请等翻译完成后继续录制")
+            return
         device = self.devices.get(self.device.get())
         if self.capture_source != "system" and device is None:
             self._start_failed("请选择可用的麦克风", "录制")
@@ -1963,8 +2070,8 @@ class InterpreterWindow(ctk.CTk):
                 run.translation_issue = ""
                 if self.current_run is run:
                     self.status.set("正在收音 · 已恢复翻译")
-            _, last_start, _, target = e
-            segment_id = self.history_store.set_segment_translation(sid, last_start, target)
+            _, last_start, _, target, first_start, last_end = e
+            segment_id = self.history_store.set_segment_translation(sid, last_start, target, first_start)
             if segment_id is None:
                 return
             if sid == self.session_id:
@@ -1973,7 +2080,8 @@ class InterpreterWindow(ctk.CTk):
                 box = self.transcript
                 at_bottom = box.yview()[1] >= .975
                 box.configure(state="normal")
-                self._insert_transcript_text(f"segment_{segment_id}", "\n" + target, "translation")
+                self._insert_translation(f"segment_{segment_id}", target, first_start, last_start, last_end,
+                                         leading_break=True)
                 box.configure(state="disabled")
                 if at_bottom:
                     box.see("end")
@@ -2010,6 +2118,7 @@ class InterpreterWindow(ctk.CTk):
                 self._receive(run, event)
                 if event[0] == "finished":
                     break
+        self._poll_session_translation()
         if not self.export_results.empty():
             self.exporting_project = False
             self.status.set(self.export_results.get_nowait())
@@ -2020,6 +2129,7 @@ class InterpreterWindow(ctk.CTk):
 
     def close(self):
         self.closing = True
+        self.translation_cancelled.set()
         if self.recording:
             self._pause_capture()
         if self.start_request is not None:
