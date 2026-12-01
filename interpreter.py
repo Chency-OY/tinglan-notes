@@ -104,20 +104,6 @@ class HistoryStore:
             cursor = db.execute("INSERT INTO segments(session_id,started,ended,source,target) VALUES (?,?,?,?,?)", (session_id, started, ended, source, target))
             return cursor.lastrowid
 
-    def set_segment_translation(self, session_id, started, target, first_started=None):
-        with self.connect() as db:
-            row = db.execute("""
-                UPDATE segments SET target=?, translation_start_id=COALESCE((
-                    SELECT first.id FROM segments AS first
-                    WHERE first.session_id=segments.session_id
-                        AND first.started=? AND first.id<=segments.id
-                    ORDER BY first.id DESC LIMIT 1
-                ), id) WHERE id=(
-                    SELECT id FROM segments WHERE session_id=? AND started=? ORDER BY id DESC LIMIT 1
-                ) RETURNING id
-            """, (target, first_started, session_id, started)).fetchone()
-            return row[0] if row else None
-
     def last_segment_id(self, session_id):
         with self.connect() as db:
             return db.execute("SELECT COALESCE(MAX(id),0) FROM segments WHERE session_id=?",
@@ -136,8 +122,8 @@ class HistoryStore:
                 db.execute("UPDATE segments SET target='', translation_start_id=NULL WHERE session_id=?",
                            (session_id,))
             db.executemany("""
-                UPDATE segments SET translation_start_id=?, target=? WHERE session_id=? AND id=?
-            """, ((first, target, session_id, last) for first, last, target in translations))
+                UPDATE segments SET translation_start_id=id, target=? WHERE session_id=? AND id=?
+            """, ((target, session_id, segment_id) for segment_id, target in translations))
 
     def sessions(self):
         with self.connect() as db:

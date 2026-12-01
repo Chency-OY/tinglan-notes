@@ -77,11 +77,11 @@ class SpeechBatchTests(unittest.TestCase):
             if len(contexts) == 1:
                 entered.set()
                 self.assertTrue(release.wait(5))
-                return "First paragraph"
-            return "Last paragraph"
+                return ("One", "Two", "Three")
+            return ("Four",)
 
         with patch("routes.online_client"), patch("routes.recognize_segment", side_effect=["甲", "乙", "丙", "丁"]), \
-             patch("routes.translate_paragraph", side_effect=translate):
+             patch("routes.translate_segments", side_effect=translate):
             worker = threading.Thread(target=priority_loop, args=(app,))
             worker.start()
             try:
@@ -99,13 +99,13 @@ class SpeechBatchTests(unittest.TestCase):
                 release.set()
                 worker.join(5)
         self.assertFalse(worker.is_alive())
-        self.assertEqual(contexts, [("甲 乙 丙", ("上一次", "Earlier")),
-                                    ("丁", ("甲 乙 丙", "First paragraph"))])
+        self.assertEqual(contexts, [(("甲", "乙", "丙"), ("上一次", "Earlier")),
+                                    (("丁",), ("甲\n乙\n丙", "One\nTwo\nThree"))])
         translations = [event for event in iter(lambda: app.events.get_nowait()
                                                 if not app.events.empty() else None, None)
-                        if event[0] == "translation"]
-        self.assertEqual([event[1] for event in translations], [116., 124.])
-        self.assertEqual([event[4:] for event in translations], [(100., 124.), (124., 126.)])
+                        if event[0] == "translations"]
+        self.assertEqual([event[1] for event in translations],
+                         [((100., "One"), (108., "Two"), (116., "Three")), ((124., "Four"),)])
 
     def test_transcription_only_saves_source_without_translation(self):
         app = buffered_app(b"\x11\x01" * SAMPLE_RATE)
