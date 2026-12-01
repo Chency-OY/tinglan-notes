@@ -34,6 +34,16 @@ def clock_text(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def transcript_language(text):
+    han = sum("\u3400" <= char <= "\u9fff" for char in text)
+    latin = sum(char.isascii() and char.isalpha() for char in text)
+    return "zh" if 3 * han > latin else "en"
+
+
+def english_translation_first(original, translated):
+    return transcript_language(original) == "zh" and transcript_language(translated) == "en"
+
+
 def safe_filename(text):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', text)[:60].strip(' .') or '未命名'
 
@@ -109,12 +119,16 @@ class HistoryStore:
             return db.execute("SELECT COALESCE(MAX(id),0) FROM segments WHERE session_id=?",
                               (session_id,)).fetchone()[0]
 
+    @staticmethod
+    def _translation_rows(db, session_id, through_id=None):
+        return db.execute("""
+            SELECT id,started,ended,source,target,COALESCE(translation_start_id,id)
+            FROM segments WHERE session_id=? AND id<=COALESCE(?,id) ORDER BY id
+        """, (session_id, through_id)).fetchall()
+
     def translation_segments(self, session_id, *, through_id=None):
         with self.connect() as db:
-            return db.execute("""
-                SELECT id,started,ended,source,target,COALESCE(translation_start_id,id)
-                FROM segments WHERE session_id=? AND id<=COALESCE(?,id) ORDER BY id
-            """, (session_id, through_id)).fetchall()
+            return self._translation_rows(db, session_id, through_id)
 
     def save_session_translations(self, session_id, translations, *, replace=False):
         with self.connect() as db:
@@ -193,6 +207,49 @@ class HistoryStore:
     def archive_session(self, sid, archived=True):
         with self.connect() as db:
             db.execute("UPDATE sessions SET archived=? WHERE id=?", (int(archived),sid))
+
+    def export_session(self, session_id, folder):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            session = db.execute("SELECT started,ended,title FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if session is None:
+                raise ValueError("找不到该会话")
+            rows = self._translation_rows(db, session_id)
+
+        started, ended, title = session
+        date = datetime.fromtimestamp(started)
+        lines = [title or date.strftime("%m.%d %H:%M"), f"开始：{clock_text(started)}",
+                 f"结束：{clock_text(ended) if ended else '进行中'}", ""]
+        starts = {row[0]: row[1] for row in rows}
+        for segment_id, start, end, original, translated, first_id in rows:
+            lines.append(f"[{clock_text(start)} – {clock_text(end)}]")
+            if translated and first_id == segment_id and english_translation_first(original, translated):
+                lines.extend((translated, original))
+            else:
+                if original:
+                    lines.append(original)
+                if translated:
+                    if first_id != segment_id and first_id in starts:
+                        first = datetime.fromtimestamp(starts[first_id]).strftime("%H:%M:%S")
+                        last = datetime.fromtimestamp(end).strftime("%H:%M:%S")
+                        lines.append(f"译文 · {first} – {last}")
+                    lines.append(translated)
+            lines.append("")
+
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / f"会话_{date:%Y%m%d_%H%M%S}_{session_id}.txt"
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="\r\n", dir=folder,
+                                             suffix=".tmp", delete=False) as temp:
+                pending = Path(temp.name)
+                temp.write("\n".join(lines) + "\n")
+            os.replace(pending, destination)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+        return destination
 
     def project_zip(self, pid, destination):
         # Take one consistent snapshot, then release SQLite before compressing files.
@@ -490,16 +547,14 @@ class Interpreter(tk.Tk):
             folder = filedialog.askdirectory(parent=self, title="选择导出文件夹")
             if not folder:
                 return
-            rows = self.history_store.segments(sid)
-            session = next(row for row in self.history_store.sessions() if row[0] == sid)
-            stem = f"会话_{datetime.fromtimestamp(session[1]):%Y%m%d_%H%M%S}_{sid}"
-            for suffix, index in (("原文", 2), ("译文", 3)):
-                lines = [f"开始：{clock_text(session[1])}", f"结束：{clock_text(session[2]) if session[2] else '进行中'}", ""]
-                lines += [f"[{clock_text(row[0])} – {clock_text(row[1])}] {row[index]}" for row in rows]
-                (Path(folder) / f"{stem}_{suffix}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            messagebox.showinfo("导出完成", "已分别保存原文和译文两个 TXT 文件。", parent=self)
+            try:
+                path = self.history_store.export_session(sid, folder)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("导出失败", str(exc), parent=self)
+                return
+            messagebox.showinfo("导出完成", f"已保存 {path.name}", parent=self)
         PillButton(actions, "继续此会话", continue_session, width=128, fill="#dce6fb", background="#ffffff").pack(side="left")
-        PillButton(actions, "导出原文和译文", export, width=160, fill="#dce6fb", background="#ffffff").pack(side="right")
+        PillButton(actions, "导出双语 TXT", export, width=160, fill="#dce6fb", background="#ffffff").pack(side="right")
 
     def load_session(self, sid):
         self.session_id = sid

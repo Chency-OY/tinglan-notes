@@ -18,7 +18,8 @@ import sounddevice as sd
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from interpreter import (APP_TITLE, FRAME_SAMPLES, SAMPLE_RATE, SERVICE, HistoryStore,
-                         Interpreter as AudioBackend, clock_text, safe_filename)
+                         Interpreter as AudioBackend, clock_text, english_translation_first,
+                         safe_filename, transcript_language)
 from routes import (KEYS, check_service_connection, priority_loop, priority_order,
                     service_failure, translate_session)
 from window_chrome import WindowsTitleStrip, main_frame_handle, show_main_on_taskbar
@@ -101,12 +102,6 @@ def move_overlay_window(window, x, y):
     user32.SetWindowPos.restype = wintypes.BOOL
     hwnd = user32.GetAncestor(window.winfo_id(), 2)
     user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015)  # Keep size, stacking order and focus.
-
-
-def transcript_language(text):
-    han = sum("\u3400" <= char <= "\u9fff" for char in text)
-    latin = sum(char.isascii() and char.isalpha() for char in text)
-    return "zh" if 3 * han > latin else "en"
 
 
 def native_color(colors):
@@ -1024,7 +1019,7 @@ class InterpreterWindow(ctk.CTk):
             entry = ctk.CTkEntry(field, textvariable=self.export_folder, border_width=1,
                                  border_color=BORDER, fg_color=CARD, text_color=INK)
             entry.pack(side="left", fill="x", expand=True)
-            label(page, "原文和译文各保存一个 TXT，保留每段时间。", 11, MUTED).pack(anchor="w", padx=24, pady=8)
+            label(page, "保存为一个双语 TXT，保留每段时间。", 11, MUTED).pack(anchor="w", padx=24, pady=8)
             button(page, "保存 TXT", self.export, 76, fill=SELECT).pack(anchor="w", padx=24)
 
     def close_export(self):
@@ -1921,7 +1916,7 @@ class InterpreterWindow(ctk.CTk):
         first = started if translation_start is None else translation_start
         box = self.transcript
         box.configure(state="normal")
-        if first == started and transcript_language(original) == "zh" and transcript_language(target) == "en":
+        if first == started and english_translation_first(original, target):
             self._insert_transcript_text(f"source_{segment_id}", target + "\n", "translation")
         else:
             text = target if original else target + "\n"
@@ -1976,20 +1971,13 @@ class InterpreterWindow(ctk.CTk):
         if not folder.is_absolute():
             self.status.set("请输入完整的保存文件夹路径")
             return
-        _, start, end, _ = self.history_store.session(sid)
-        stem = f"会话_{datetime.fromtimestamp(start):%Y%m%d_%H%M%S}_{sid}"
-        rows = self.history_store.segments(sid)
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            for suffix, index in (("原文", 2), ("译文", 3)):
-                lines = [self.history_store.title(sid), f"开始：{clock_text(start)}", f"结束：{clock_text(end) if end else '进行中'}", ""]
-                lines += [f"[{clock_text(r[0])} – {clock_text(r[1])}] {r[index]}" for r in rows]
-                (folder / f"{stem}_{suffix}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError as exc:
-            self.status.set(f"导出失败 · {exc.strerror}")
+            path = self.history_store.export_session(sid, folder)
+        except (OSError, ValueError) as exc:
+            self.status.set(f"导出失败 · {exc}")
             return
         self.close_export()
-        self.status.set("已分别导出原文和译文")
+        self.status.set(f"已保存 {path.name}")
 
     def toggle(self):
         if self.closing:

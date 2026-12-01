@@ -243,6 +243,19 @@ class BackfillRecordingTests(unittest.TestCase):
                 rendered = app.transcript.get("1.0", "end")
                 self.assertIn("First paragraph\n先显示的补译", rendered)
                 self.assertIn("Follow the second point\n对应中文在下面", rendered)
+
+                export_dir = Path(directory) / "导出"
+                app.export_folder.set(str(export_dir))
+                app.toggle_export()
+                app.export()
+                files = list(export_dir.iterdir())
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].suffix, ".txt")
+                exported = files[0].read_text(encoding="utf-8-sig")
+                self.assertIn("First paragraph\n先显示的补译", exported)
+                self.assertIn("Follow the second point\n对应中文在下面", exported)
+                self.assertIn("New original\n实时译文", exported)
+                self.assertIn("结束：进行中", exported)
             finally:
                 release.set()
                 if app.recording or app.start_request is not None:
