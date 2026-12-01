@@ -8,7 +8,7 @@ import httpx
 import numpy as np
 
 from interpreter import FRAME_SAMPLES, SAMPLE_RATE
-from routes import (ASR_CHUNK_BYTES, check_service_connection, priority_loop, recognize_segment,
+from routes import (ASR_CHUNK_BYTES, check_service_connection, online_client, priority_loop, recognize_segment,
                     simplified_chinese, speech_batches, translate_paragraph, translate_text)
 
 
@@ -126,6 +126,18 @@ class SpeechBatchTests(unittest.TestCase):
         self.assertFalse(app.translation_enabled)
         events = list(iter(lambda: app.events.get_nowait() if not app.events.empty() else None, None))
         self.assertIn(("final_pair", 100., 101., "仍能记下原文", "", 7), events)
+
+    def test_windows_uses_native_https_when_frozen_tls_cannot_start(self):
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("Windows HTTPS fallback")
+        with (patch.dict("routes.os.environ", {"SSL_CERT_FILE": "", "SSL_CERT_DIR": "",
+                                                "HTTPS_PROXY": "", "ALL_PROXY": ""}),
+              patch("routes.httpx.Client", side_effect=FileNotFoundError("TLS startup")),
+              patch("routes.ssl.create_default_context", side_effect=FileNotFoundError("TLS startup")),
+              patch("windows_https.WinHttpClient") as native):
+            self.assertIs(online_client(12.), native.return_value)
+        native.assert_called_once_with(12.)
 
     def test_local_only_does_not_initialize_http_client(self):
         app = buffered_app(b"\x11\x01" * SAMPLE_RATE)

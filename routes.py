@@ -64,7 +64,15 @@ def online_client(timeout=30.):
         # Honor explicit certificate overrides. Otherwise retry with Windows' trusted roots.
         if sys.platform != "win32" or os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
             raise
-        return httpx.Client(timeout=limits, verify=ssl.create_default_context())
+        try:
+            context = ssl.create_default_context()
+        except FileNotFoundError:
+            if os.environ.get("HTTPS_PROXY") or os.environ.get("ALL_PROXY"):
+                raise
+            from windows_https import WinHttpClient
+
+            return WinHttpClient(timeout)
+        return httpx.Client(timeout=limits, verify=context)
 
 
 def deepseek_transcript(client, key, pcm, *, timeout=30.):
@@ -127,6 +135,9 @@ def service_failure(exc):
     if isinstance(exc, httpx.TimeoutException):
         return "连接超时"
     if isinstance(exc, httpx.ConnectError):
+        message = str(exc)
+        if message.startswith("Windows HTTPS "):
+            return message
         return "无法连接服务，请检查网络或证书"
     return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
 
@@ -191,7 +202,7 @@ def translate_paragraph(client, routes, keys, source, previous, notify):
             return translate_text(client, name, keys[KEYS[name][0]], source, previous)
         except Exception as exc:
             failures.append(f"{name} {service_failure(exc)}")
-    notify(("status", "本段翻译失败 · 已保留原文 · " + "，".join(failures)))
+    notify(("translation_issue", "本段翻译失败 · 已保留原文 · " + "，".join(failures)))
     return ""
 
 
@@ -293,8 +304,9 @@ def priority_loop(app):
                 try:
                     client = resources.enter_context(online_client())
                 except (OSError, ValueError, httpx.HTTPError) as exc:
+                    event = "translation_issue" if app.translation_enabled else "status"
                     app.translation_enabled = False
-                    app.events.put(("status", f"在线服务不可用 · 已切换到本地转写 · {service_failure(exc)}"))
+                    app.events.put((event, f"在线服务不可用 · {service_failure(exc)}"))
             if client is not None and app.translation_enabled:
                 def translate():
                     try:

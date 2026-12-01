@@ -300,6 +300,7 @@ class RecordingRun:
         self.session_id = None
         self.capture_started = 0.
         self.failure = ""
+        self.translation_issue = ""
 
     def process(self):
         try:
@@ -1791,6 +1792,7 @@ class InterpreterWindow(ctk.CTk):
     def _open_capture(self, request, candidates, device):
         stream = None
         keys, routes = {}, []
+        credentials_unreadable = False
         use_deepseek = request.recognition_source == "deepseek" or (
             request.recognition_source == "auto" and request.translation_enabled)
         providers = candidates if request.translation_enabled else (["DeepSeek"] if use_deepseek else [])
@@ -1798,6 +1800,7 @@ class InterpreterWindow(ctk.CTk):
             try:
                 credentials = {key: keyring.get_password(SERVICE, key) for key in KEYS[name]}
             except Exception:
+                credentials_unreadable = True
                 continue
             if all(credentials.values()):
                 keys.update(credentials)
@@ -1808,6 +1811,10 @@ class InterpreterWindow(ctk.CTk):
             return
         asr_key = keys.get("deepseek_key") if use_deepseek else None
         run = RecordingRun(self.history_store, keys, routes, bool(routes), request.language, asr_key)
+        if request.translation_enabled and not routes:
+            run.translation_issue = "翻译密钥不可用"
+            if credentials_unreadable:
+                run.translation_issue += "（Windows 凭据读取失败）"
         try:
             def open_microphone(capture, blocksize=FRAME_SAMPLES):
                 return sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
@@ -1889,9 +1896,9 @@ class InterpreterWindow(ctk.CTk):
         if new:
             self._add_recording_row(sid, request.project_id)
         mode = "同传" if run.translation_enabled else ("DeepSeek 转写" if run.asr_key else "本地转写")
-        if request.translation_enabled and not run.translation_enabled:
-            mode += "（翻译密钥不可用）"
         status = f"正在收音 · {mode}"
+        if run.translation_issue:
+            status += f" · {run.translation_issue}"
         if request.switch_error:
             status = "切换失败 · 已恢复原设置继续收音"
         self.status.set(status)
@@ -1952,6 +1959,10 @@ class InterpreterWindow(ctk.CTk):
             if self.view_id == sid:
                 self._write_segment(start, end, src, dst, segment_id=segment_id)
         elif e[0] == "translation":
+            if run.translation_issue:
+                run.translation_issue = ""
+                if self.current_run is run:
+                    self.status.set("正在收音 · 已恢复翻译")
             _, last_start, _, target = e
             segment_id = self.history_store.set_segment_translation(sid, last_start, target)
             if segment_id is None:
@@ -1966,11 +1977,18 @@ class InterpreterWindow(ctk.CTk):
                 box.configure(state="disabled")
                 if at_bottom:
                     box.see("end")
+        elif e[0] == "translation_issue":
+            run.translation_issue = e[1]
+            if self.current_run is run:
+                self.status.set(run.translation_issue)
         elif e[0] == "status":
             if any(word in e[1] for word in ("失败", "中断", "错误", "overflow")):
                 run.failure = e[1]
             if self.current_run is run:
-                self.status.set(e[1])
+                message = e[1]
+                if run.translation_issue and not any(word in message for word in ("中断", "错误")):
+                    message += f" · {run.translation_issue}"
+                self.status.set(message)
         elif e[0] == "finished":
             if self.current_run is run:
                 self._pause_capture()
@@ -1980,7 +1998,7 @@ class InterpreterWindow(ctk.CTk):
             run.saved.set()  # Previous translations have reached SQLite before continuation.
             if not self.recording and self.start_request is None and self.view_id == sid:
                 self._select(sid)
-                self.status.set(run.failure or ("已暂停收音 · 剩余文字在后台保存" if self.pending_runs else "已暂停 · 已保存"))
+                self.status.set(run.failure or run.translation_issue or ("已暂停收音 · 剩余文字在后台保存" if self.pending_runs else "已暂停 · 已保存"))
 
     def poll(self):
         for run in list(self.pending_runs):
