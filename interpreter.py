@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import io
 import os
 import queue
@@ -40,8 +41,95 @@ def transcript_language(text):
     return "zh" if 3 * han > latin else "en"
 
 
-def english_translation_first(original, translated):
-    return transcript_language(original) == "zh" and transcript_language(translated) == "en"
+@dataclass(frozen=True)
+class TranscriptParagraph:
+    segment_ids: tuple[int, ...]
+    original: str
+    translation: str
+    translation_first: bool = False
+
+    def lines(self):
+        lines = [(self.original, "original"), (self.translation, "translation")]
+        if self.translation_first:
+            lines.reverse()
+        return [(text, tag) for text, tag in lines if text]
+
+
+def join_transcript_fragments(fragments, language):
+    parts = [line.strip() for text in fragments for line in text.splitlines() if line.strip()]
+    if language == "en":
+        return " ".join(parts)
+    joined = []
+    previous = ""
+    for part in parts:
+        if previous and previous[-1].isascii() and previous[-1].isalnum() and part[0].isascii() and part[0].isalnum():
+            joined.append(" ")
+        joined.append(part)
+        previous = part
+    return "".join(joined)
+
+
+def transcript_paragraphs(rows):
+    """Group readable paragraphs and attach legacy translations to their recorded source range."""
+    indices = {row[0]: i for i, row in enumerate(rows)}
+    legacy = {}
+    previous_target = -1
+    for i, (_, _, _, _, target, first_id) in enumerate(rows):
+        if target.strip():
+            first = indices.get(first_id, i)
+            if previous_target < first < i:
+                legacy[first] = i
+            previous_target = i
+
+    def build(group):
+        originals = [row[3] for row in group]
+        translations = [row[4] for row in group]
+        source_language = transcript_language("".join(originals))
+        target_language = transcript_language("".join(translations))
+        return TranscriptParagraph(
+            tuple(row[0] for row in group),
+            join_transcript_fragments(originals, source_language),
+            join_transcript_fragments(translations, target_language),
+            source_language == "zh" and target_language == "en",
+        )
+
+    paragraphs = []
+    group = []
+    group_kind = None
+    size = 0
+    i = 0
+    while i < len(rows):
+        if i in legacy:
+            if group:
+                paragraphs.append(build(group))
+                group = []
+            last = legacy[i] + 1
+            paragraphs.append(build(rows[i:last]))
+            i = last
+            continue
+
+        row = rows[i]
+        i += 1
+        _, start, end, source, target, _ = row
+        source, target = source.strip(), target.strip()
+        if not source and not target:
+            continue
+        kind = (transcript_language(source), transcript_language(target) if target else None, bool(source))
+        chars = max(len(source), len(target))
+        if group:
+            elapsed = end - group[0][1]
+            sentence_ended = (group[-1][3] or group[-1][4]).rstrip().endswith((".", "?", "!", "。", "？", "！"))
+            if (kind != group_kind or start - group[-1][2] > 4 or elapsed > 48 or size + chars > 560
+                    or (sentence_ended and (size >= 260 or elapsed >= 34))):
+                paragraphs.append(build(group))
+                group = []
+        if not group:
+            group_kind, size = kind, 0
+        group.append(row)
+        size += chars
+    if group:
+        paragraphs.append(build(group))
+    return paragraphs
 
 
 def safe_filename(text):
@@ -220,20 +308,8 @@ class HistoryStore:
         date = datetime.fromtimestamp(started)
         lines = [title or date.strftime("%m.%d %H:%M"), f"开始：{clock_text(started)}",
                  f"结束：{clock_text(ended) if ended else '进行中'}", ""]
-        starts = {row[0]: row[1] for row in rows}
-        for segment_id, start, end, original, translated, first_id in rows:
-            lines.append(f"[{clock_text(start)} – {clock_text(end)}]")
-            if translated and first_id == segment_id and english_translation_first(original, translated):
-                lines.extend((translated, original))
-            else:
-                if original:
-                    lines.append(original)
-                if translated:
-                    if first_id != segment_id and first_id in starts:
-                        first = datetime.fromtimestamp(starts[first_id]).strftime("%H:%M:%S")
-                        last = datetime.fromtimestamp(end).strftime("%H:%M:%S")
-                        lines.append(f"译文 · {first} – {last}")
-                    lines.append(translated)
+        for paragraph in transcript_paragraphs(rows):
+            lines.extend(text for text, _ in paragraph.lines())
             lines.append("")
 
         folder = Path(folder)

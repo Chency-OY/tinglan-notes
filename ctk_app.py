@@ -18,8 +18,8 @@ import sounddevice as sd
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from interpreter import (APP_TITLE, FRAME_SAMPLES, SAMPLE_RATE, SERVICE, HistoryStore,
-                         Interpreter as AudioBackend, clock_text, english_translation_first,
-                         safe_filename, transcript_language)
+                         Interpreter as AudioBackend, clock_text, safe_filename,
+                         transcript_language, transcript_paragraphs)
 from routes import (KEYS, check_service_connection, priority_loop, priority_order,
                     service_failure, translate_session)
 from window_chrome import WindowsTitleStrip, main_frame_handle, show_main_on_taskbar
@@ -289,36 +289,41 @@ class RecordOrb(tk.Canvas):
 
 
 class OverlayCaption(ctk.CTkFrame):
-    """Show one translated segment in a static, wrapped card."""
+    """Fit short subtitles to their text and wrap longer ones in a compact card."""
 
-    WIDTH = 460
+    MAX_WIDTH = 326
+    FONT_SIZE = 14
+    MIN_FONT_SIZE = 11
 
     def __init__(self, parent, chroma, scale):
         super().__init__(parent, fg_color=CARD, bg_color=chroma, border_width=1,
-                         border_color=BORDER, corner_radius=14)
+                         border_color=BORDER, corner_radius=12)
         self.scale = scale
-        self.pad_x = round(16 * scale)
-        self.pad_y = round(10 * scale)
+        self.pad_x = round(12 * scale)
+        self.pad_y = round(8 * scale)
         self.body = tk.Label(self, anchor="nw", justify="left", borderwidth=0, padx=0, pady=0)
         self.update_appearance()
 
     def update_appearance(self):
         self.body.configure(bg=native_color(CARD), fg=native_color(INK))
 
-    def show(self, text, width, max_height, y):
-        text_width = max(1, width - 2 * self.pad_x)
-        self.body.configure(text=text, wraplength=text_width)
-        for size in range(16, 11, -1):
-            self.body.configure(font=(FONT, -round(size * self.scale)))
+    def fit(self, text, max_width, max_height):
+        limit = max(1, max_width - 2 * self.pad_x)
+        self.body.configure(text=text)
+        for size in range(self.FONT_SIZE, self.MIN_FONT_SIZE - 1, -1):
+            self.body.configure(font=(FONT, -round(size * self.scale)), wraplength=0)
+            text_width = self.body.winfo_reqwidth()
+            if text_width > limit:
+                text_width = limit
+                self.body.configure(wraplength=limit)
             height = self.body.winfo_reqheight() + 2 * self.pad_y
             if height <= max_height:
                 break
+        width = min(max_width, text_width + 2 * self.pad_x)
         height = min(height, max_height)
         self.configure(width=width / self.scale, height=height / self.scale)
-        self.body.place(x=self.pad_x, y=self.pad_y, width=text_width,
-                        height=max(1, height - 2 * self.pad_y))
-        self.place(x=0, y=y / self.scale)
-        return height
+        self.body.place(x=self.pad_x, y=self.pad_y, width=text_width, height=max(1, height - 2 * self.pad_y))
+        return width, height
 
 
 class RecordingRun:
@@ -551,6 +556,10 @@ class InterpreterWindow(ctk.CTk):
         self.meta.pack(fill="x")
 
     def _build_feed(self):
+        self.transcript_rows = {}
+        self.displayed_paragraphs = []
+        self.paragraph_anchors = {}
+        self.has_text = False
         self.body = ctk.CTkFrame(self.main, fg_color="transparent")
         self.body.grid(row=1, column=0, sticky="nsew", padx=16, pady=(5, 4))
         self.empty = ctk.CTkFrame(self.body, fg_color="transparent")
@@ -573,10 +582,9 @@ class InterpreterWindow(ctk.CTk):
     def _size_fonts(self):
         box = self.transcript
         for tag, size, color, before, after in (
-            ("stamp", max(8, self.subtitle_size - 2), MUTED, 10, 3),
-            ("translation_stamp", max(8, self.subtitle_size - 2), MUTED, 3, 1),
             ("original", self.subtitle_size, SUB, 0, 4),
-            ("translation", self.subtitle_size, INK, 0, 6),
+            ("translation", self.subtitle_size, INK, 0, 4),
+            ("paragraph_gap", max(6, self.subtitle_size // 2), SUB, 0, 2),
         ):
             box.tag_configure(tag, font=(FONT, size, "normal"), foreground=native_color(color),
                               spacing1=before, spacing3=after)
@@ -912,19 +920,26 @@ class InterpreterWindow(ctk.CTk):
         size = self.float_canvas.winfo_reqwidth()
         left, top, right, bottom = monitor_work_area(self, (x, y))
         x = max(left, min(right - size, x))
-        width = height = size
-        caption_y = size + round(6 * scale)
-        if self.overlay_caption_enabled and self.overlay_subtitle and bottom - top > caption_y:
-            width = min(round(caption.WIDTH * scale), right - left)
-            height = caption_y + caption.show(self.overlay_subtitle, width, bottom - top - caption_y, caption_y)
+        y = max(top, min(bottom - size, y))
+        win_left, win_top, win_right, win_bottom = x, y, x + size, y + size
+        gap = round(6 * scale)
+        below = bottom - y - size - gap
+        above = y - top - gap
+        available = max(above, below)
+        if self.overlay_caption_enabled and self.overlay_subtitle and available > 2 * caption.pad_y:
+            max_width = min(round(caption.MAX_WIDTH * scale), right - left)
+            width, height = caption.fit(self.overlay_subtitle, max_width, available)
+            card_x = max(left, min(right - width, x + (size - width) // 2))
+            card_y = y + size + gap if height <= below else y - gap - height
+            win_left, win_top = min(x, card_x), min(y, card_y)
+            win_right, win_bottom = max(x + size, card_x + width), max(y + size, card_y + height)
+            caption.place(x=(card_x - win_left) / scale, y=(card_y - win_top) / scale)
         else:
             caption.place_forget()
-        base = max(left, min(right - width, x + (size - width) // 2))
-        displayed_y = max(top, min(bottom - height, y))
-        self.float_canvas.place(x=x - base, y=0)
-        win.geometry(f"{width}x{height}")
-        move_overlay_window(win, base, displayed_y)
-        return x, max(top, min(bottom - size, y))
+        self.float_canvas.place(x=x - win_left, y=y - win_top)
+        win.geometry(f"{win_right - win_left}x{win_bottom - win_top}")
+        move_overlay_window(win, win_left, win_top)
+        return x, y
 
     def update_overlay(self):
         if not self.float_enabled.get():
@@ -1019,7 +1034,7 @@ class InterpreterWindow(ctk.CTk):
             entry = ctk.CTkEntry(field, textvariable=self.export_folder, border_width=1,
                                  border_color=BORDER, fg_color=CARD, text_color=INK)
             entry.pack(side="left", fill="x", expand=True)
-            label(page, "保存为一个双语 TXT，保留每段时间。", 11, MUTED).pack(anchor="w", padx=24, pady=8)
+            label(page, "保存为一个双语 TXT，正文与会话中的段落顺序一致。", 11, MUTED).pack(anchor="w", padx=24, pady=8)
             button(page, "保存 TXT", self.export, 76, fill=SELECT).pack(anchor="w", padx=24)
 
     def close_export(self):
@@ -1558,9 +1573,7 @@ class InterpreterWindow(ctk.CTk):
                 if self.translation_blocks_capture and data[1]:
                     self.backfill_locations.pop(sid, None)
                     if selected:
-                        position, end = self.transcript.yview()
-                        self._render_transcript(sid)
-                        self.transcript.yview_moveto(1. if end >= .975 else position)
+                        self._render_transcript(sid, reset=False)
                 self.translation_session = None
                 self.translation_blocks_capture = False
                 self._session_translation_button()
@@ -1574,8 +1587,7 @@ class InterpreterWindow(ctk.CTk):
             self.backfill_locations[sid] = self.current_backfill_first
         if self.view_id != sid:
             return
-        for segment_id, target in pairs:
-            self._show_segment_translation(segment_id, target)
+        self._update_view_translations(pairs)
         self._backfill_link_state()
         if first_in_job and (not self.recording or self.session_id != sid):
             self._show_backfill_result()
@@ -1588,8 +1600,9 @@ class InterpreterWindow(ctk.CTk):
 
     def _show_backfill_result(self):
         segment_id = self.backfill_locations.get(self.view_id)
-        if segment_id in self.segment_details:
-            self.transcript.yview(f"source_{segment_id}")
+        anchor = self.paragraph_anchors.get(segment_id)
+        if anchor:
+            self.transcript.yview(anchor)
 
     def _session_translation_button(self):
         busy = self.view_id is not None and self.view_id == self.translation_session
@@ -1844,28 +1857,17 @@ class InterpreterWindow(ctk.CTk):
         self._refresh_row_selection()
         self._dock_state()
 
-    def _render_transcript(self, sid):
-        self.segment_details = {}
-        self.shown_translations = set()
-        self.transcript.configure(state="normal")
-        self.transcript.delete("1.0", "end")
-        for mark in self.transcript.mark_names():
-            if mark.startswith(("segment_", "source_")):
-                self.transcript.mark_unset(mark)
-        self.transcript.configure(state="disabled")
-        segments = self.history_store.translation_segments(sid) if sid else []
-        starts = {row[0]: row[1] for row in segments}
-        self.has_text = False
-        for segment_id, started, ended, original, translated, first_id in segments:
-            self._write_segment(started, ended, original, translated, scroll=False, segment_id=segment_id,
-                                translation_start=starts.get(first_id))
-        if not self.has_text:
-            self.scroll.pack_forget()
-            self.transcript.pack_forget()
-            self.empty_title.configure(text="正在聆听" if self.recording and sid == self.session_id else "开始一段同传" if sid is None else "暂无字幕")
-            self.empty_hint.configure(text="识别到的文字会逐段显示" if self.recording and sid == self.session_id else
-                                      "原文与译文将在这里逐段显示" if sid is None else "这段会话还没有已保存的内容")
-            self.empty.place(relx=.5, rely=.48, anchor="center")
+    def _render_transcript(self, sid, *, reset=True):
+        rows = self.history_store.translation_segments(sid) if sid else []
+        self.transcript_rows = {row[0]: row for row in rows}
+        self._refresh_transcript(reset=reset)
+
+    def _update_view_translations(self, pairs, *, follow_tail=False):
+        for segment_id, target in pairs:
+            row = self.transcript_rows.get(segment_id)
+            if row is not None:
+                self.transcript_rows[segment_id] = (*row[:4], target, segment_id)
+        self._refresh_transcript(follow_tail=follow_tail)
 
     def _header_state(self):
         info = self.history_store.session(self.view_id) if self.view_id else None
@@ -1880,68 +1882,83 @@ class InterpreterWindow(ctk.CTk):
         self.export_btn.configure(state="normal" if info else "disabled")
         self._session_translation_button()
 
-    def _write_segment(self, started, ended, original, translated, *, segment_id, scroll=True,
-                       translation_start=None):
+    def _refresh_transcript(self, *, reset=False, follow_tail=False):
         box = self.transcript
+        paragraphs = transcript_paragraphs(list(self.transcript_rows.values()))
+        old = self.displayed_paragraphs
+        prefix = 0
+        if not reset:
+            for before, after in zip(old, paragraphs):
+                if before != after:
+                    break
+                prefix += 1
+            if prefix == len(old) == len(paragraphs):
+                return
+
         at_bottom = box.yview()[1] >= .975
-        if not self.has_text:
-            self.empty.place_forget()
-            self.scroll.pack(side="right", fill="y")
-            box.pack(fill="both", expand=True)
-            self.has_text = True
+        start = "1.0" if reset else "end-1c"
+        if not reset and prefix < len(old):
+            start = box.index(f"paragraph_{old[prefix].segment_ids[0]}")
+        top = box.index("@0,0")
+        anchor = self._reading_anchor(top) if not reset and box.compare(top, ">=", start) else None
+
         box.configure(state="normal")
-        stamp = datetime.fromtimestamp(started).strftime("%H:%M:%S")
-        if ended:
-            stamp += datetime.fromtimestamp(ended).strftime("  –  %H:%M:%S")
-        box.insert("end-1c", stamp + "\n", "stamp")
-        self.segment_details[segment_id] = (started, ended, original)
-        box.mark_set(f"source_{segment_id}", "end-1c")
-        box.mark_gravity(f"source_{segment_id}", "left")
-        if original:
-            self._insert_transcript_text("end-1c", original, "original")
-        box.mark_set(f"segment_{segment_id}", "end-1c")
-        box.mark_gravity(f"segment_{segment_id}", "left")
-        if original:
-            box.insert("end-1c", "\n", "original")
+        box.delete(start, "end")
+        for paragraph in old[prefix:]:
+            box.mark_unset(f"paragraph_{paragraph.segment_ids[0]}")
+        for paragraph in paragraphs[prefix:]:
+            mark = f"paragraph_{paragraph.segment_ids[0]}"
+            box.mark_set(mark, "end-1c")
+            box.mark_gravity(mark, "left")
+            for text, tag in paragraph.lines():
+                self._append_transcript_line(text, tag)
+            box.insert("end-1c", "\n", "paragraph_gap")
         box.configure(state="disabled")
-        if translated:
-            self._show_segment_translation(segment_id, translated, translation_start)
-        if scroll and at_bottom:
+
+        self.displayed_paragraphs = paragraphs
+        self.paragraph_anchors = {sid: f"paragraph_{paragraph.segment_ids[0]}"
+                                  for paragraph in paragraphs for sid in paragraph.segment_ids}
+        self._transcript_empty_state()
+        if follow_tail and at_bottom:
             box.see("end")
+        elif anchor and (mark := self.paragraph_anchors.get(anchor[0])):
+            box.yview(f"{mark} +{anchor[1]}c")
 
-    def _show_segment_translation(self, segment_id, target, translation_start=None):
-        if segment_id not in self.segment_details or segment_id in self.shown_translations:
-            return
-        started, ended, original = self.segment_details[segment_id]
-        first = started if translation_start is None else translation_start
+    def _reading_anchor(self, top):
         box = self.transcript
-        box.configure(state="normal")
-        if first == started and english_translation_first(original, target):
-            self._insert_transcript_text(f"source_{segment_id}", target + "\n", "translation")
+        mark = box.mark_previous(f"{top} +1c")
+        while mark and not mark.startswith("paragraph_"):
+            mark = box.mark_previous(mark)
+        if mark:
+            chars = (box.count(mark, top, "chars") or (0,))[0]
+            return int(mark.removeprefix("paragraph_")), max(0, chars)
+        return None
+
+    def _transcript_empty_state(self):
+        has_text = bool(self.displayed_paragraphs)
+        if has_text:
+            if not self.has_text:
+                self.empty.place_forget()
+                self.scroll.pack(side="right", fill="y")
+                self.transcript.pack(fill="both", expand=True)
         else:
-            text = target if original else target + "\n"
-            self._insert_translation(f"segment_{segment_id}", text, first, started, ended, leading_break=bool(original))
-        box.configure(state="disabled")
-        self.shown_translations.add(segment_id)
+            self.scroll.pack_forget()
+            self.transcript.pack_forget()
+            sid = self.view_id
+            listening = self.recording and sid == self.session_id
+            self.empty_title.configure(text="正在聆听" if listening else "开始一段同传" if sid is None else "暂无字幕")
+            self.empty_hint.configure(text="识别到的文字会逐段显示" if listening else
+                                      "原文与译文将在这里逐段显示" if sid is None else "这段会话还没有已保存的内容")
+            self.empty.place(relx=.5, rely=.48, anchor="center")
+        self.has_text = has_text
 
-    def _insert_translation(self, index, text, first, last, end, *, leading_break=False):
-        box = self.transcript
-        index = box.index(index)
-        self._insert_transcript_text(index, text, "translation")
-        if first is not None and first != last:
-            begin_time = datetime.fromtimestamp(first).strftime("%H:%M:%S")
-            end_time = datetime.fromtimestamp(end).strftime("%H:%M:%S")
-            box.insert(index, f"译文 · {begin_time} – {end_time}\n", "translation_stamp")
-        if leading_break:
-            box.insert(index, "\n", "translation")
-
-    def _insert_transcript_text(self, index, text, tag):
-        box = self.transcript
-        index = box.index(index)
-        for part in reversed(re.split(r"([A-Za-z][A-Za-z0-9 ,.'’:/()!?-]*)", text)):
+    def _append_transcript_line(self, text, tag):
+        content = []
+        for part in re.split(r"([A-Za-z][A-Za-z0-9 ,.'’:/()!?-]*)", text):
             if part:
                 tags = (tag, "english") if part[0].isascii() and part[0].isalpha() else (tag,)
-                box.insert(index, part, tags)
+                content.extend((part, tags))
+        self.transcript.insert("end-1c", *content, "\n", (tag,))
 
     def select_session(self, sid):
         self.close_settings()
@@ -2187,7 +2204,8 @@ class InterpreterWindow(ctk.CTk):
                 self._show_overlay_translation(dst, src, transcript_only=not run.translation_enabled,
                                                preserve_other=not dst)
             if self.view_id == sid:
-                self._write_segment(start, end, src, dst, segment_id=segment_id)
+                self.transcript_rows[segment_id] = (segment_id, start, end, src, dst, segment_id)
+                self._refresh_transcript(follow_tail=True)
         elif e[0] == "translations":
             pairs = [(run.awaiting_translation[start], target) for start, target in e[1]
                      if start in run.awaiting_translation]
@@ -2203,11 +2221,7 @@ class InterpreterWindow(ctk.CTk):
             if sid == self.session_id:
                 self._show_overlay_translation(pairs[-1][1], preserve_other=True)
             if self.view_id == sid:
-                at_bottom = self.transcript.yview()[1] >= .975
-                for segment_id, target in pairs:
-                    self._show_segment_translation(segment_id, target)
-                if at_bottom:
-                    self.transcript.see("end")
+                self._update_view_translations(pairs, follow_tail=True)
         elif e[0] == "translation_skipped":
             self._release_live_translation(run, e[1], e[2])
         elif e[0] == "translation_issue":

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 from ctk_app import InterpreterWindow
-from interpreter import HistoryStore
+from interpreter import HistoryStore, transcript_paragraphs
 from routes import SESSION_TRANSLATION_CHARS, translate_paragraph, translate_segments, translate_session
 
 
@@ -160,6 +160,35 @@ class AlignedResponseTests(unittest.TestCase):
         self.assertEqual(requests[1:], ["One.", "Two."])
 
 
+class ReadingParagraphTests(unittest.TestCase):
+    def test_old_merged_translation_follows_all_its_english_fragments(self):
+        rows = [
+            (1, 100, 106, "Sometimes my friends", "", 1),
+            (2, 106, 114, "ask this question.", "", 2),
+            (3, 114, 122, "When will you retire?", "有时朋友会问。\n你什么时候退休？", 1),
+            (4, 122, 129, "This part is still being translated.", "", 4),
+        ]
+        paragraphs = transcript_paragraphs(rows)
+        self.assertEqual([p.segment_ids for p in paragraphs], [(1, 2, 3), (4,)])
+        self.assertEqual(paragraphs[0].lines(), [
+            ("Sometimes my friends ask this question. When will you retire?", "original"),
+            ("有时朋友会问。你什么时候退休？", "translation"),
+        ])
+        self.assertEqual(paragraphs[1].lines(), [("This part is still being translated.", "original")])
+
+    def test_short_paired_fragments_are_read_together_and_gaps_start_a_new_paragraph(self):
+        rows = [
+            (1, 100, 106, "Good morning.", "早上好。", 1),
+            (2, 106, 113, "Thanks for coming.", "感谢各位到场。", 2),
+            (3, 121, 126, "Let's start.", "我们开始吧。", 3),
+        ]
+        paragraphs = transcript_paragraphs(rows)
+        self.assertEqual([p.segment_ids for p in paragraphs], [(1, 2), (3,)])
+        self.assertEqual(paragraphs[0].lines(), [
+            ("Good morning. Thanks for coming.", "original"), ("早上好。感谢各位到场。", "translation"),
+        ])
+
+
 class BackfillRecordingTests(unittest.TestCase):
     def test_saved_backfill_appears_before_the_job_finishes_while_recording(self):
         second_started = threading.Event()
@@ -243,6 +272,8 @@ class BackfillRecordingTests(unittest.TestCase):
                 rendered = app.transcript.get("1.0", "end")
                 self.assertIn("First paragraph\n先显示的补译", rendered)
                 self.assertIn("Follow the second point\n对应中文在下面", rendered)
+                self.assertNotRegex(rendered, r"\b\d\d:\d\d:\d\d\b")
+                self.assertNotIn("译文 ·", rendered)
 
                 export_dir = Path(directory) / "导出"
                 app.export_folder.set(str(export_dir))
@@ -256,6 +287,9 @@ class BackfillRecordingTests(unittest.TestCase):
                 self.assertIn("Follow the second point\n对应中文在下面", exported)
                 self.assertIn("New original\n实时译文", exported)
                 self.assertIn("结束：进行中", exported)
+                body = exported.split("\n\n", 1)[1]
+                self.assertNotRegex(body, r"\b\d\d:\d\d:\d\d\b")
+                self.assertNotIn("译文 ·", body)
             finally:
                 release.set()
                 if app.recording or app.start_request is not None:

@@ -44,10 +44,13 @@ class OverlayCaptionTests(unittest.TestCase):
                 app.update()
                 body = caption.body
                 self.assertEqual(body.cget("text"), segment)
-                self.assertGreater(body.winfo_height(), 2 * round(16 * caption.scale))
-                self.assertEqual(body.cget("font"), f"{{{FONT}}} {-round(16 * caption.scale)}")
+                self.assertGreater(body.winfo_height(), 2 * round(caption.FONT_SIZE * caption.scale))
+                self.assertEqual(body.cget("font"), f"{{{FONT}}} {-round(caption.FONT_SIZE * caption.scale)}")
                 self.assertEqual(body.winfo_height(), body.winfo_reqheight())
-                self.assertGreaterEqual(caption.winfo_rooty(), orb.winfo_rooty() + orb.winfo_height())
+                self.assertTrue(
+                    caption.winfo_rooty() >= orb.winfo_rooty() + orb.winfo_height()
+                    or caption.winfo_rooty() + caption.winfo_height() <= orb.winfo_rooty()
+                )
                 left, top, right, bottom = monitor_work_area(app, app.ball_position)
                 self.assertGreaterEqual(app.overlay.winfo_rootx(), left)
                 self.assertGreaterEqual(app.overlay.winfo_rooty(), top)
@@ -97,6 +100,44 @@ class OverlayCaptionTests(unittest.TestCase):
                     app.after_cancel(callback)
                 app.destroy()
 
+
+    def test_caption_width_follows_text_and_wraps_without_moving_the_ball(self):
+        with tempfile.TemporaryDirectory() as folder, patch("ctk_app.sd.query_devices", return_value=[]):
+            store = HistoryStore(Path(folder) / "test.db")
+            app = InterpreterWindow(store)
+            try:
+                app.update()
+                orb, caption = app.float_canvas, app.overlay_caption
+                origin = (orb.winfo_rootx(), orb.winfo_rooty())
+                app._show_overlay_translation("", "谢谢。", transcript_only=True)
+                app.update()
+                short_width, short_height = caption.winfo_width(), caption.winfo_height()
+                self.assertLess(short_width, round(110 * caption.scale))
+                self.assertEqual(int(caption.body.cget("wraplength")), 0)
+                self.assertEqual((orb.winfo_rootx(), orb.winfo_rooty()), origin)
+
+                text = "This caption should increase its height and wrap before it gets too wide. " * 4
+                app._show_overlay_translation("", text, transcript_only=True)
+                app.update()
+                self.assertEqual(caption.body.cget("text"), text.strip())
+                self.assertLessEqual(caption.winfo_width(), round(caption.MAX_WIDTH * caption.scale) + 1)
+                self.assertGreater(caption.winfo_height(), 3 * short_height)
+                self.assertEqual((orb.winfo_rootx(), orb.winfo_rooty()), origin)
+
+                left, top, right, bottom = monitor_work_area(app, app.ball_position)
+                anchor = (right - orb.winfo_width() - 8, bottom - orb.winfo_height() - 8)
+                app.ball_position = app._place_overlay(*anchor)
+                app.update()
+                self.assertEqual((orb.winfo_rootx(), orb.winfo_rooty()), anchor)
+                self.assertLessEqual(caption.winfo_rooty() + caption.winfo_height(), anchor[1])
+                self.assertGreaterEqual(caption.winfo_rooty(), top)
+                self.assertGreaterEqual(caption.winfo_rootx(), left)
+                self.assertLessEqual(caption.winfo_rootx() + caption.winfo_width(), right)
+            finally:
+                app.close_overlay()
+                for callback in app.tk.splitlist(app.tk.call("after", "info")):
+                    app.after_cancel(callback)
+                app.destroy()
 
     def test_popup_recording_controls_share_main_window_preferences(self):
         with tempfile.TemporaryDirectory() as folder, patch("ctk_app.sd.query_devices", return_value=[]):
